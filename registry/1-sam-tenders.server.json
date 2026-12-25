@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kangyou04/us-federal-tenders-mcp",
+  "title": "US Federal Tenders & Awards MCP (SAM.gov + USASpending)",
+  "description": "Search live SAM.gov federal tenders with RFP attachments and USASpending 12-month award benchmarks.",
+  "version": "1.0.0",
+  "websiteUrl": "https://apify.com/kangyou04/apify-sam-tenders-mcp",
+  "repository": {
+    "url": "https://github.com/kangyou04/apify-zero-proxy-mcp-kit",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://kangyou04--apify-sam-tenders-mcp.apify.actor/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Apify Bearer token (Bearer YOUR_APIFY_TOKEN)",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
