@@ -1,0 +1,66 @@
+{
+  "name": "Daily US Federal Tenders (SAM.gov + USASpending Award Benchmarks) to Slack",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Overview\nPulls active US federal tenders from SAM.gov and enriches each notice with USASpending.gov past 12-month award benchmarks.\n\n**Setup:** Add `APIFY_TOKEN` to your n8n environment variables, customize `naicsCode` / `setAside`, then connect Slack or Email to the final node.",
+        "height": 200,
+        "width": 320,
+        "color": 7
+      },
+      "id": "overview-note",
+      "name": "Overview Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-140, 220]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 8 * * 1-5" }]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Weekday 8AM Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/kangyou04~apify-sam-tenders-mcp/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"naicsCode\": \"541512\",\n  \"noticeType\": \"o\",\n  \"setAside\": \"SBA\",\n  \"maxResults\": 10,\n  \"includeDetails\": true,\n  \"includeAttachments\": true,\n  \"includeAwardBenchmark\": true\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "apify-sam-call",
+      "name": "Fetch SAM.gov + USASpending via Apify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const d = item.json;\n  return {\n    json: {\n      text: `*[${d.solicitationNumber || 'N/A'}]* ${d.title}\\n• Agency: ${d.department || 'N/A'} (${d.subAgency || ''})\\n• Deadline: ${d.responseDate || 'TBD'} | RFP Files: ${d.attachmentCount || 0}\\n• Past Awards: ${d.awardBenchmarkSummary || 'N/A'}\\n• Link: ${d.samUrl}`\n    }\n  };\n});"
+      },
+      "id": "format-digest",
+      "name": "Format Bid Alert Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 300]
+    }
+  ],
+  "connections": {
+    "Weekday 8AM Trigger": { "main": [[{ "node": "Fetch SAM.gov + USASpending via Apify", "type": "main", "index": 0 }]] },
+    "Fetch SAM.gov + USASpending via Apify": { "main": [[{ "node": "Format Bid Alert Message", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}

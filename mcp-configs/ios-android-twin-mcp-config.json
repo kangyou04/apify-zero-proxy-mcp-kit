@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "apple-app-store-intelligence": {
+      "url": "https://kangyou04--apify-appstore-intelligence-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    },
+    "google-play-intelligence": {
+      "url": "https://kangyou04--apify-google-play-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    }
+  }
+}

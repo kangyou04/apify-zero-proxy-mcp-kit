@@ -1,0 +1,138 @@
+{
+  "name": "Daily iOS + Android Top Charts & Developer Lead Tracker",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Overview\nCaptures daily US Top Free charts on both Apple App Store and Google Play Store, including Android exact install counts and public developer emails.\n\n**Setup:** Set `APIFY_TOKEN` in n8n environment variables, change `country` (`us`, `kr`, `jp`, `gb`, etc.) if needed, and attach Google Sheets or Airtable.",
+        "height": 230,
+        "width": 320,
+        "color": 7
+      },
+      "id": "overview-note",
+      "name": "Overview Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-180, 220]
+    },
+    {
+      "parameters": {
+        "content": "## Live Dual-Store Charts\nFetches official Apple Marketing Tools JSON and Google Play `vyAe2` chart RPC in parallel (zero proxies).",
+        "height": 110,
+        "width": 280,
+        "color": 7
+      },
+      "id": "charts-note",
+      "name": "Charts Section Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [420, 40]
+    },
+    {
+      "parameters": {
+        "content": "## Daily ASO Snapshot\nStandardizes rank, ratings, exact installs, and developer contact fields with a `snapshotDate` key for historical tracking.",
+        "height": 110,
+        "width": 320,
+        "color": 7
+      },
+      "id": "snapshot-note",
+      "name": "Snapshot Section Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [760, 40]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 8 * * *" }]
+        }
+      },
+      "id": "daily-trigger",
+      "name": "Daily 8AM Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 340]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/kangyou04~apify-appstore-intelligence-mcp/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"mode\": \"top_charts\",\n  \"chartType\": \"top-free\",\n  \"country\": \"us\",\n  \"maxApps\": 20,\n  \"includeReviews\": false\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "ios-charts-call",
+      "name": "Fetch iOS US Top Free",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/kangyou04~apify-google-play-mcp/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"mode\": \"charts\",\n  \"chartType\": \"top-free\",\n  \"category\": \"APPLICATION\",\n  \"country\": \"us\",\n  \"language\": \"en\",\n  \"maxApps\": 20,\n  \"enrichDetails\": true,\n  \"includeReviews\": false\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "android-charts-call",
+      "name": "Fetch Android US Top Free",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 460]
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "merge-charts",
+      "name": "Merge iOS + Android Charts",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [760, 340]
+    },
+    {
+      "parameters": {
+        "jsCode": "const snapshotDate = new Date().toISOString().slice(0, 10);\nreturn items.map((item) => {\n  const app = item.json;\n  const isIos = Boolean(app.appStoreUrl);\n  return {\n    json: {\n      snapshotDate,\n      platform: isIos ? 'iOS' : 'Android',\n      rank: isIos ? app.rankPosition : app.rank,\n      appId: app.appId,\n      appName: isIos ? app.name : app.title,\n      developer: isIos ? app.developerName : app.developer,\n      developerEmail: app.developerEmail || null,\n      developerWebsite: app.developerWebsite || null,\n      category: isIos ? app.primaryGenre : app.category,\n      rating: app.rating,\n      ratingsCount: isIos ? app.reviewCount : app.ratingsCount,\n      exactInstalls: app.exactInstalls || null,\n      formattedPrice: app.formattedPrice,\n      version: app.version,\n      storeUrl: isIos ? app.appStoreUrl : app.storeUrl\n    }\n  };\n});"
+      },
+      "id": "normalize-charts",
+      "name": "Build Unified ASO Snapshot Table",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1020, 340]
+    }
+  ],
+  "connections": {
+    "Daily 8AM Trigger": {
+      "main": [
+        [
+          { "node": "Fetch iOS US Top Free", "type": "main", "index": 0 },
+          { "node": "Fetch Android US Top Free", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Fetch iOS US Top Free": {
+      "main": [[{ "node": "Merge iOS + Android Charts", "type": "main", "index": 0 }]]
+    },
+    "Fetch Android US Top Free": {
+      "main": [[{ "node": "Merge iOS + Android Charts", "type": "main", "index": 1 }]]
+    },
+    "Merge iOS + Android Charts": {
+      "main": [[{ "node": "Build Unified ASO Snapshot Table", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}

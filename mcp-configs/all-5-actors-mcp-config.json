@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "us-federal-tenders": {
+      "url": "https://kangyou04--apify-sam-tenders-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    },
+    "shopify-app-store": {
+      "url": "https://kangyou04--apify-shopify-apps-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    },
+    "ai-startup-hiring-intent": {
+      "url": "https://kangyou04--apify-ats-hiring-intent-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    },
+    "apple-app-store-intelligence": {
+      "url": "https://kangyou04--apify-appstore-intelligence-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    },
+    "google-play-intelligence": {
+      "url": "https://kangyou04--apify-google-play-mcp.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_APIFY_TOKEN"
+      }
+    }
+  }
+}

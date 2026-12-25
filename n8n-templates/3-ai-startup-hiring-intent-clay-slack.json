@@ -1,0 +1,66 @@
+{
+  "name": "Daily AI & Tech Startup Hiring Intent Signals (Greenhouse + Ashby)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Overview\nTracks live hiring velocity and AI/ML or Sales/GTM department expansion across 30 verified tech startups via public Greenhouse & Ashby JSON APIs.\n\n**Setup:** Set `APIFY_TOKEN` in n8n environment variables, pick a `presetPack` or `customBoards`, then push output rows to Clay, HubSpot, or Slack.",
+        "height": 210,
+        "width": 320,
+        "color": 7
+      },
+      "id": "overview-note",
+      "name": "Overview Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-140, 210]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 7 * * 1-5" }]
+        }
+      },
+      "id": "daily-trigger",
+      "name": "Weekday 7AM Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/kangyou04~apify-ats-hiring-intent-mcp/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"presetPack\": \"ai_leaders\",\n  \"departmentCategory\": \"AI/ML\",\n  \"remoteOnly\": false,\n  \"maxJobs\": 25,\n  \"includeIntentSummary\": true\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "apify-ats-call",
+      "name": "Fetch AI Startup Hiring Signals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const j = item.json;\n  return {\n    json: {\n      company: j.companyName,\n      velocity: j.companyVelocity,\n      signal: j.companyHiringSignal,\n      role: j.title,\n      dept: j.departmentCategory,\n      level: j.seniorityLevel,\n      remote: j.isRemote,\n      location: j.location,\n      url: j.jobUrl\n    }\n  };\n});"
+      },
+      "id": "normalize-leads",
+      "name": "Format Hiring Intent Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 300]
+    }
+  ],
+  "connections": {
+    "Weekday 7AM Trigger": { "main": [[{ "node": "Fetch AI Startup Hiring Signals", "type": "main", "index": 0 }]] },
+    "Fetch AI Startup Hiring Signals": { "main": [[{ "node": "Format Hiring Intent Output", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}

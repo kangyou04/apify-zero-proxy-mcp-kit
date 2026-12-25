@@ -1,0 +1,138 @@
+{
+  "name": "Cross-Platform iOS + Android 1-Star Bug & Churn Radar",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Overview\nPulls 1-star user reviews from both Apple App Store (iOS) and Google Play Store (Android) in parallel, then normalizes them into one unified churn radar table.\n\n**Setup:** Add `APIFY_TOKEN` in n8n environment variables and replace the sample iOS (`1232780281`) and Android (`notion.id`) IDs with your target apps.",
+        "height": 230,
+        "width": 320,
+        "color": 7
+      },
+      "id": "overview-note",
+      "name": "Overview Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-180, 220]
+    },
+    {
+      "parameters": {
+        "content": "## Parallel Store Extraction\nQueries iOS and Android zero-proxy Apify Actors simultaneously (`ratingFilter: 1`) so version bugs surface on both platforms.",
+        "height": 110,
+        "width": 280,
+        "color": 7
+      },
+      "id": "extract-note",
+      "name": "Extraction Section Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [420, 40]
+    },
+    {
+      "parameters": {
+        "content": "## Unified Schema Output\nMerges both feeds into identical columns (`platform`, `appVersion`, `painPointText`, `developerEmail`) ready for Slack or Notion.",
+        "height": 110,
+        "width": 320,
+        "color": 7
+      },
+      "id": "normalize-note",
+      "name": "Normalize Section Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [760, 40]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1" }]
+        }
+      },
+      "id": "weekly-trigger",
+      "name": "Weekly Monday 9AM Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 340]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/kangyou04~apify-appstore-intelligence-mcp/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"mode\": \"app_ids\",\n  \"appIds\": [\"1232780281\"],\n  \"country\": \"us\",\n  \"maxApps\": 5,\n  \"includeReviews\": true,\n  \"maxReviewsPerApp\": 15,\n  \"ratingFilter\": 1\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "ios-1star-call",
+      "name": "Extract iOS 1-Star Reviews",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/kangyou04~apify-google-play-mcp/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"mode\": \"details\",\n  \"appIds\": [\"notion.id\"],\n  \"country\": \"us\",\n  \"language\": \"en\",\n  \"maxApps\": 5,\n  \"enrichDetails\": true,\n  \"includeReviews\": true,\n  \"maxReviewsPerApp\": 15,\n  \"reviewSort\": \"newest\",\n  \"ratingFilter\": 1\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "android-1star-call",
+      "name": "Extract Android 1-Star Reviews",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 460]
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "merge-platforms",
+      "name": "Merge iOS + Android Apps",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [760, 340]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = [];\nfor (const item of items) {\n  const app = item.json;\n  const isIos = Boolean(app.appStoreUrl);\n  const platform = isIos ? 'iOS' : 'Android';\n  const appName = isIos ? app.name : app.title;\n  const storeUrl = isIos ? app.appStoreUrl : app.storeUrl;\n  const developer = isIos ? app.developerName : app.developer;\n  for (const rev of (app.reviews || [])) {\n    rows.push({\n      json: {\n        platform,\n        appId: app.appId,\n        appName,\n        developer,\n        developerEmail: app.developerEmail || null,\n        appRating: app.rating,\n        exactInstalls: app.exactInstalls || null,\n        reviewId: rev.reviewId,\n        reviewStars: rev.rating,\n        reviewTitle: rev.title || null,\n        painPointText: isIos ? (rev.body || '') : (rev.text || ''),\n        appVersion: rev.appVersion || app.version || null,\n        reviewDate: rev.updatedAt || null,\n        storeUrl\n      }\n    });\n  }\n}\nreturn rows;"
+      },
+      "id": "normalize-1star-radar",
+      "name": "Normalize Cross-Platform 1-Star Radar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1020, 340]
+    }
+  ],
+  "connections": {
+    "Weekly Monday 9AM Trigger": {
+      "main": [
+        [
+          { "node": "Extract iOS 1-Star Reviews", "type": "main", "index": 0 },
+          { "node": "Extract Android 1-Star Reviews", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Extract iOS 1-Star Reviews": {
+      "main": [[{ "node": "Merge iOS + Android Apps", "type": "main", "index": 0 }]]
+    },
+    "Extract Android 1-Star Reviews": {
+      "main": [[{ "node": "Merge iOS + Android Apps", "type": "main", "index": 1 }]]
+    },
+    "Merge iOS + Android Apps": {
+      "main": [[{ "node": "Normalize Cross-Platform 1-Star Radar", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}
