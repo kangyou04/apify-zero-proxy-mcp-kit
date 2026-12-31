@@ -1,56 +1,136 @@
 {
-  "name": "Cross-Platform iOS + Android 1-Star Bug & Churn Radar",
+  "name": "Cross-Platform iOS + Android 1-Star Bug & Churn Radar (AI Triage + Sheets + Slack)",
   "nodes": [
     {
       "parameters": {
-        "content": "## Overview\nPulls 1-star user reviews from both Apple App Store (iOS) and Google Play Store (Android) in parallel, then normalizes them into one unified churn radar table.\n\n**Setup:** Add `APIFY_TOKEN` in n8n environment variables and replace the sample iOS (`1232780281`) and Android (`notion.id`) IDs with your target apps.",
-        "height": 230,
-        "width": 320,
-        "color": 7
+        "content": "## Cross-Platform iOS + Android 1-Star Bug & Churn Radar (AI Triage + Sheets + Slack)\n\n### How it works\nThis workflow automates weekly mobile app quality monitoring across both Apple App Store (iOS) and Google Play Store (Android) in parallel without headless browsers or proxies. A central Config node feeds target app IDs into two lightweight Apify extraction requests filtered to 1-star reviews. The workflow merges both feeds, normalizes and deduplicates reviews into a single schema with heuristic bug categories (`crash`, `billing`, `login`, `performance`), archives every row to Google Sheets, checks an alert threshold, generates an AI root-cause triage summary when complaints spike, and posts an actionable digest to Slack.\n\n### Setup\n1. Create a free or paid Apify account and add `APIFY_TOKEN` to your n8n environment variables.\n2. Open **Set Target Apps Config** and replace the sample iOS numeric ID (`1232780281`), Android package ID (`notion.id`), `country`, and `minUrgentCount` threshold.\n3. Connect your **Google Sheets** credential and select your spreadsheet/tab in **Log 1-Star Reviews to Google Sheets**.\n4. Connect your **OpenAI** credential in **AI Root-Cause Triage Summary** and your **Slack** credential + channel in **Send Urgent Bug Radar to Slack**.\n\n### Customization\nAdjust the cron trigger to run daily right after app releases, add multiple competitor IDs in **Set Target Apps Config**, or swap Slack for Notion, Linear, or Jira to auto-file bug tickets.",
+        "height": 620,
+        "width": 440,
+        "color": 1
       },
       "id": "overview-note",
       "name": "Overview Sticky Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [-180, 220]
+      "position": [
+        -460,
+        0
+      ]
     },
     {
       "parameters": {
-        "content": "## Parallel Store Extraction\nQueries iOS and Android zero-proxy Apify Actors simultaneously (`ratingFilter: 1`) so version bugs surface on both platforms.",
+        "content": "### 1. Config & Dual-Store Extraction\nEdit app IDs and thresholds once in **Set Target Apps Config**, then query iOS and Android 1-star reviews in parallel.",
         "height": 110,
-        "width": 280,
+        "width": 520,
         "color": 7
       },
-      "id": "extract-note",
+      "id": "section-extract-note",
       "name": "Extraction Section Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [420, 40]
+      "position": [
+        200,
+        0
+      ]
     },
     {
       "parameters": {
-        "content": "## Unified Schema Output\nMerges both feeds into identical columns (`platform`, `appVersion`, `painPointText`, `developerEmail`) ready for Slack or Notion.",
+        "content": "### 2. Normalize, Dedupe & Archive\nUnifies both store payloads, deduplicates review IDs, tags issue types, logs raw rows to Google Sheets, and builds a weekly digest.",
         "height": 110,
-        "width": 320,
+        "width": 720,
         "color": 7
       },
-      "id": "normalize-note",
+      "id": "section-normalize-note",
       "name": "Normalize Section Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [760, 40]
+      "position": [
+        780,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### 3. Alert Gate, AI Triage & Slack Digest\nTriggers AI root-cause clustering and Slack notifications only when 1-star review volume meets your configured alert threshold.",
+        "height": 110,
+        "width": 720,
+        "color": 7
+      },
+      "id": "section-alert-note",
+      "name": "Alert Section Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1560,
+        0
+      ]
     },
     {
       "parameters": {
         "rule": {
-          "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1" }]
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1"
+            }
+          ]
         }
       },
       "id": "weekly-trigger",
       "name": "Weekly Monday 9AM Trigger",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [220, 340]
+      "position": [
+        20,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "cfg-ios",
+              "name": "iosAppIds",
+              "value": "={{ [\"1232780281\"] }}",
+              "type": "array"
+            },
+            {
+              "id": "cfg-android",
+              "name": "androidAppIds",
+              "value": "={{ [\"notion.id\"] }}",
+              "type": "array"
+            },
+            {
+              "id": "cfg-country",
+              "name": "country",
+              "value": "us",
+              "type": "string"
+            },
+            {
+              "id": "cfg-max",
+              "name": "maxReviewsPerApp",
+              "value": 15,
+              "type": "number"
+            },
+            {
+              "id": "cfg-threshold",
+              "name": "minUrgentCount",
+              "value": 3,
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "target-config",
+      "name": "Set Target Apps Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        320
+      ]
     },
     {
       "parameters": {
@@ -59,19 +139,27 @@
         "sendQuery": true,
         "queryParameters": {
           "parameters": [
-            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+            {
+              "name": "token",
+              "value": "={{ $env.APIFY_TOKEN }}"
+            }
           ]
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "{\n  \"mode\": \"app_ids\",\n  \"appIds\": [\"1232780281\"],\n  \"country\": \"us\",\n  \"maxApps\": 5,\n  \"includeReviews\": true,\n  \"maxReviewsPerApp\": 15,\n  \"ratingFilter\": 1\n}",
-        "options": { "timeout": 120000 }
+        "jsonBody": "={{ JSON.stringify({ mode: \"app_ids\", appIds: $json.iosAppIds, country: $json.country, maxApps: 5, includeReviews: true, maxReviewsPerApp: $json.maxReviewsPerApp, ratingFilter: 1 }) }}",
+        "options": {
+          "timeout": 120000
+        }
       },
       "id": "ios-1star-call",
       "name": "Extract iOS 1-Star Reviews",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [480, 220]
+      "position": [
+        500,
+        200
+      ]
     },
     {
       "parameters": {
@@ -80,19 +168,27 @@
         "sendQuery": true,
         "queryParameters": {
           "parameters": [
-            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
+            {
+              "name": "token",
+              "value": "={{ $env.APIFY_TOKEN }}"
+            }
           ]
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "{\n  \"mode\": \"details\",\n  \"appIds\": [\"notion.id\"],\n  \"country\": \"us\",\n  \"language\": \"en\",\n  \"maxApps\": 5,\n  \"enrichDetails\": true,\n  \"includeReviews\": true,\n  \"maxReviewsPerApp\": 15,\n  \"reviewSort\": \"newest\",\n  \"ratingFilter\": 1\n}",
-        "options": { "timeout": 120000 }
+        "jsonBody": "={{ JSON.stringify({ mode: \"details\", appIds: $json.androidAppIds, country: $json.country, language: \"en\", maxApps: 5, enrichDetails: true, includeReviews: true, maxReviewsPerApp: $json.maxReviewsPerApp, reviewSort: \"newest\", ratingFilter: 1 }) }}",
+        "options": {
+          "timeout": 120000
+        }
       },
       "id": "android-1star-call",
       "name": "Extract Android 1-Star Reviews",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [480, 460]
+      "position": [
+        500,
+        440
+      ]
     },
     {
       "parameters": {
@@ -102,37 +198,281 @@
       "name": "Merge iOS + Android Apps",
       "type": "n8n-nodes-base.merge",
       "typeVersion": 3,
-      "position": [760, 340]
+      "position": [
+        780,
+        320
+      ]
     },
     {
       "parameters": {
-        "jsCode": "const rows = [];\nfor (const item of items) {\n  const app = item.json;\n  const isIos = Boolean(app.appStoreUrl);\n  const platform = isIos ? 'iOS' : 'Android';\n  const appName = isIos ? app.name : app.title;\n  const storeUrl = isIos ? app.appStoreUrl : app.storeUrl;\n  const developer = isIos ? app.developerName : app.developer;\n  for (const rev of (app.reviews || [])) {\n    rows.push({\n      json: {\n        platform,\n        appId: app.appId,\n        appName,\n        developer,\n        developerEmail: app.developerEmail || null,\n        appRating: app.rating,\n        exactInstalls: app.exactInstalls || null,\n        reviewId: rev.reviewId,\n        reviewStars: rev.rating,\n        reviewTitle: rev.title || null,\n        painPointText: isIos ? (rev.body || '') : (rev.text || ''),\n        appVersion: rev.appVersion || app.version || null,\n        reviewDate: rev.updatedAt || null,\n        storeUrl\n      }\n    });\n  }\n}\nreturn rows;"
+        "jsCode": "const seen = new Set();\nconst rows = [];\nconst classifyIssue = (text) => {\n  const s = String(text || \"\").toLowerCase();\n  if (/crash|freeze|blank|black screen|stuck|bug|broken/.test(s)) return \"crash_or_bug\";\n  if (/charge|billing|subscription|refund|cancel|paywall|price/.test(s)) return \"billing_or_paywall\";\n  if (/login|sign in|password|otp|account|locked/.test(s)) return \"auth_or_login\";\n  if (/slow|lag|battery|sync|load/.test(s)) return \"performance_or_sync\";\n  return \"other_ux\";\n};\nconst snapshotDate = new Date().toISOString().slice(0, 10);\nfor (const item of items) {\n  const app = item.json || {};\n  const isIos = Boolean(app.appStoreUrl);\n  const platform = isIos ? \"iOS\" : \"Android\";\n  const appName = isIos ? app.name : app.title;\n  const storeUrl = isIos ? app.appStoreUrl : app.storeUrl;\n  const developer = isIos ? app.developerName : app.developer;\n  for (const rev of (app.reviews || [])) {\n    const dedupeKey = `${platform}:${rev.reviewId || rev.id || \"\"}`;\n    if (seen.has(dedupeKey)) continue;\n    seen.add(dedupeKey);\n    const painPointText = isIos ? (rev.body || \"\") : (rev.text || \"\");\n    rows.push({\n      json: {\n        snapshotDate,\n        platform,\n        appId: app.appId || null,\n        appName: appName || null,\n        developer: developer || null,\n        developerEmail: app.developerEmail || null,\n        appRating: app.rating ?? null,\n        exactInstalls: app.exactInstalls || null,\n        reviewId: rev.reviewId || null,\n        reviewStars: rev.rating ?? 1,\n        issueCategory: classifyIssue(`${rev.title || \"\"} ${painPointText}`),\n        reviewTitle: rev.title || null,\n        painPointText,\n        appVersion: rev.appVersion || app.version || null,\n        reviewDate: rev.updatedAt || null,\n        storeUrl: storeUrl || null\n      }\n    });\n  }\n}\nreturn rows;"
       },
       "id": "normalize-1star-radar",
-      "name": "Normalize Cross-Platform 1-Star Radar",
+      "name": "Normalize & Deduplicate Reviews",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1020, 340]
+      "position": [
+        1020,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "1-Star Radar",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {}
+        },
+        "options": {}
+      },
+      "id": "log-google-sheets",
+      "name": "Log 1-Star Reviews to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1280,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $(\"Set Target Apps Config\").first()?.json || {};\nconst minUrgentCount = Number(cfg.minUrgentCount || 3);\nconst reviews = items.map((i) => i.json);\nconst byPlatform = { iOS: 0, Android: 0 };\nconst byCategory = {};\nconst byVersion = {};\nfor (const r of reviews) {\n  if (r.platform === \"iOS\") byPlatform.iOS += 1;\n  else byPlatform.Android += 1;\n  byCategory[r.issueCategory] = (byCategory[r.issueCategory] || 0) + 1;\n  const verKey = `${r.platform} v${r.appVersion || \"unknown\"}`;\n  byVersion[verKey] = (byVersion[verKey] || 0) + 1;\n}\nconst topSamples = reviews.slice(0, 12).map((r) => `[${r.platform} | ${r.issueCategory} | v${r.appVersion || \"?\"}] ${r.painPointText.slice(0, 220)}`).join(\"\\n\");\nreturn [{\n  json: {\n    snapshotDate: new Date().toISOString().slice(0, 10),\n    total1StarReviews: reviews.length,\n    minUrgentCount,\n    iosCount: byPlatform.iOS,\n    androidCount: byPlatform.Android,\n    categoryBreakdown: byCategory,\n    versionBreakdown: byVersion,\n    sampleQuotesForAI: topSamples\n  }\n}];"
+      },
+      "id": "aggregate-digest",
+      "name": "Aggregate Weekly Churn Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-threshold",
+              "leftValue": "={{ $json.total1StarReviews }}",
+              "rightValue": "={{ $json.minUrgentCount }}",
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "threshold-gate",
+      "name": "Check Churn Alert Threshold",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1560,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "list"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a mobile product and QA analyst. Summarize 1-star app store reviews into 3 concise bullet points: (1) Top root-cause bug/regression, (2) Billing or UX friction, (3) Recommended immediate fix for engineering/ASO."
+            },
+            {
+              "role": "user",
+              "content": "=Date: {{ $json.snapshotDate }}\nTotal 1-Star Reviews: {{ $json.total1StarReviews }} (iOS: {{ $json.iosCount }}, Android: {{ $json.androidCount }})\nCategories: {{ JSON.stringify($json.categoryBreakdown) }}\nVersions: {{ JSON.stringify($json.versionBreakdown) }}\n\nSample Reviews:\n{{ $json.sampleQuotesForAI }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ai-triage-summary",
+      "name": "AI Root-Cause Triage Summary",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        1840,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "YOUR_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=*Weekly iOS + Android 1-Star Bug & Churn Radar ({{ $(\"Aggregate Weekly Churn Digest\").item.json.snapshotDate }})*\n• Total 1-Star Reviews: *{{ $(\"Aggregate Weekly Churn Digest\").item.json.total1StarReviews }}* (iOS: {{ $(\"Aggregate Weekly Churn Digest\").item.json.iosCount }} | Android: {{ $(\"Aggregate Weekly Churn Digest\").item.json.androidCount }})\n• Categories: `{{ JSON.stringify($(\"Aggregate Weekly Churn Digest\").item.json.categoryBreakdown) }}`\n\n*AI Root-Cause Triage:*\n{{ $json.message?.content || $json.text || \"See Google Sheet for full rows.\" }}",
+        "otherOptions": {}
+      },
+      "id": "slack-alert",
+      "name": "Send Urgent Bug Radar to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        2120,
+        340
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "below-threshold-noop",
+      "name": "Below Threshold (No Alert)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1840,
+        560
+      ]
     }
   ],
   "connections": {
     "Weekly Monday 9AM Trigger": {
       "main": [
         [
-          { "node": "Extract iOS 1-Star Reviews", "type": "main", "index": 0 },
-          { "node": "Extract Android 1-Star Reviews", "type": "main", "index": 0 }
+          {
+            "node": "Set Target Apps Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Target Apps Config": {
+      "main": [
+        [
+          {
+            "node": "Extract iOS 1-Star Reviews",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Extract Android 1-Star Reviews",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
     "Extract iOS 1-Star Reviews": {
-      "main": [[{ "node": "Merge iOS + Android Apps", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Merge iOS + Android Apps",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Extract Android 1-Star Reviews": {
-      "main": [[{ "node": "Merge iOS + Android Apps", "type": "main", "index": 1 }]]
+      "main": [
+        [
+          {
+            "node": "Merge iOS + Android Apps",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
     },
     "Merge iOS + Android Apps": {
-      "main": [[{ "node": "Normalize Cross-Platform 1-Star Radar", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Normalize & Deduplicate Reviews",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Deduplicate Reviews": {
+      "main": [
+        [
+          {
+            "node": "Log 1-Star Reviews to Google Sheets",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Aggregate Weekly Churn Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Weekly Churn Digest": {
+      "main": [
+        [
+          {
+            "node": "Check Churn Alert Threshold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Churn Alert Threshold": {
+      "main": [
+        [
+          {
+            "node": "AI Root-Cause Triage Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Below Threshold (No Alert)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Root-Cause Triage Summary": {
+      "main": [
+        [
+          {
+            "node": "Send Urgent Bug Radar to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
-  "settings": { "executionOrder": "v1" }
+  "settings": {
+    "executionOrder": "v1"
+  }
 }
