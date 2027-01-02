@@ -263,10 +263,11 @@ const SAMPLE_APPS_3 = [
   },
 ];
 
-test('0. All 5 n8n templates: Header Auth only (7 HTTP nodes, 0 URL token query), 0 secrets, valid graph, 0px overlap, WF4 zero staticData', () => {
+test('0. All 5 n8n templates: 7 Apify Header Auth + 2 Sheets OAuth2 requests, 0 URL token query, 0 secrets, valid graph, 0px overlap, WF4 zero staticData', () => {
   const files = fs.readdirSync(TEMPLATES_DIR).filter((f) => f.endsWith('.json')).sort();
   assert.equal(files.length, 5);
   let totalHttpNodes = 0;
+  let sheetsHttpNodes = 0;
 
   for (const f of files) {
     const raw = fs.readFileSync(path.join(TEMPLATES_DIR, f), 'utf8');
@@ -278,9 +279,17 @@ test('0. All 5 n8n templates: Header Auth only (7 HTTP nodes, 0 URL token query)
     const names = new Set(wf.nodes.map((n) => n.name));
     for (const n of wf.nodes) {
       if (n.type === 'n8n-nodes-base.httpRequest') {
-        totalHttpNodes += 1;
-        assert.equal(n.parameters.authentication, 'genericCredentialType');
-        assert.equal(n.parameters.genericAuthType, 'httpHeaderAuth');
+        if (n.parameters.nodeCredentialType === 'googleSheetsOAuth2Api') {
+          sheetsHttpNodes += 1;
+          assert.ok(f.startsWith('4-'));
+          assert.equal(n.parameters.authentication, 'predefinedCredentialType');
+          assert.equal(n.parameters.url, '=https://sheets.googleapis.com/v4/spreadsheets/{{ encodeURIComponent($("Set Target Apps Config").first().json.radarSpreadsheetId) }}:batchUpdate');
+        } else {
+          totalHttpNodes += 1;
+          assert.match(n.parameters.url, /^https:\/\/api\.apify\.com\//);
+          assert.equal(n.parameters.authentication, 'genericCredentialType');
+          assert.equal(n.parameters.genericAuthType, 'httpHeaderAuth');
+        }
         assert.equal(n.parameters.sendQuery, undefined);
       }
       if (f.startsWith('4-') && n.type === 'n8n-nodes-base.code') {
@@ -322,6 +331,7 @@ test('0. All 5 n8n templates: Header Auth only (7 HTTP nodes, 0 URL token query)
     }
   }
   assert.equal(totalHttpNodes, 7);
+  assert.equal(sheetsHttpNodes, 2);
 });
 
 test('1. Reviews 0건: zero sheet writes, zero OpenAI calls, zero Slack alerts, clean exit', () => {
@@ -398,15 +408,15 @@ test('5. 임계치 이상: saves rows, persists AI cache + dispatching, sends 1 
   assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent' && Boolean(r.aiSummaryHash) && Boolean(r.aiSummary)));
 });
 
-test('6. 동시 실행 경계 검증(비중첩 순차 안전 vs 동시 초기 스냅샷 레이스 한계 명시적 재현)', () => {
-  // Without an external atomic DB/Redis lock, two overlapping isolated runs that both read the identical initial Sheet snapshot race.
+test('6. 잠금 우회 대조군은 동일한 초기 스냅샷으로 두 번 발송', () => {
+  // Bypassing the named range gate, two overlapping isolated runs that both read the identical initial Sheet snapshot race.
   const hRace = createIsolatedWf4Harness({ minUrgentCount: 3 });
   const sharedInitialSnapshot = [];
   const rA = hRace.runIsolated({ apifyApps: SAMPLE_APPS_3, initialReadSnapshot: sharedInitialSnapshot });
   const rB = hRace.runIsolated({ apifyApps: SAMPLE_APPS_3, initialReadSnapshot: sharedInitialSnapshot });
   assert.equal(rA.alerted, true);
   assert.equal(rB.alerted, true);
-  assert.equal(hRace.stats.slackCalls, 2); // Honestly reproduces the documented no-external-DB concurrency limit
+  assert.equal(hRace.stats.slackCalls, 2);
 
   // Once Run A has persisted its rows, any subsequent sequential run observes them and produces 0 duplicates
   const rC = hRace.runIsolated({ apifyApps: SAMPLE_APPS_3 });
@@ -738,4 +748,134 @@ test('[R5] explicit auth error overrides transient text and store error counts s
   assert.equal(r.sheetRows[0].alertStatus, 'alert_config_error');
   assert.equal(r.digest.collectionErrorCount, 3);
   assert.equal(r.digest.collectionErrors[0].platform, 'iOS');
+});
+
+const radar = JSON.parse(fs.readFileSync(WF4_PATH, 'utf8'));
+const named = (name) => radar.nodes.find(n => n.name === name);
+const acquire = 'Acquire Radar Lock';
+const verify = 'Verify Radar Lock';
+const release = 'Release Radar Lock';
+const configName = 'Set Target Apps Config';
+const cfg = { radarSpreadsheetId: 'sample', lockAnchorSheetId: 42, iosAppIds: ['123'] };
+const ctxFor = (records) => ({ $: name => ({ first: () => ({ json: records[name] }) }) });
+
+test('24. Every path to collection holds the same spreadsheet lock and every completed branch releases once', () => {
+  const targets = name => (radar.connections[name]?.main || []).flat().map(e => e.node);
+  const sources = name => radar.nodes.map(n => n.name).filter(src => targets(src).includes(name));
+  assert.deepEqual(targets(configName), [acquire]);
+  assert.deepEqual(sources(verify), [acquire]);
+  assert.deepEqual(targets(acquire), [verify]);
+  assert.deepEqual(targets(verify), ['Extract iOS 1-Star Reviews', 'Extract Android 1-Star Reviews']);
+  for (const target of targets(verify)) assert.deepEqual(sources(target), [verify]);
+  assert.deepEqual(sources(release), [
+    'Below Threshold (Saved Only)', 'Mark Reviews Notified in Google Sheets',
+    'Mark Alert Failed (Retriable) in Google Sheets',
+  ]);
+  for (const n of radar.nodes) {
+    if (n.type.endsWith('.stickyNote')) continue;
+    if (n.name !== 'Radar Run Result') assert.ok(targets(n.name).length, n.name);
+    if (n.type.endsWith('.googleSheets')) {
+      assert.equal(n.parameters.documentId.value, '={{ $("Set Target Apps Config").first().json.radarSpreadsheetId }}');
+    }
+  }
+  for (const n of [named(acquire), named(release)]) {
+    assert.equal(n.executeOnce, true);
+    assert.equal(n.retryOnFail, false);
+    assert.equal(n.onError, 'stopWorkflow');
+    assert.equal(n.parameters.method, 'POST');
+    assert.deepEqual(n.parameters.options, { timeout: 30000 });
+  }
+});
+
+test('25. Reject incomplete or unrelated acquisition replies before fetching', () => {
+  for (const lock of [null, {}, { name: 'wrong', namedRangeId: 'a' },
+    { name: 'ChurnRadar_RunLock_v1', namedRangeId: '' },
+    { name: 'ChurnRadar_RunLock_v1', namedRangeId: ' ' }]) {
+    const json = { spreadsheetId: cfg.radarSpreadsheetId, replies: [{ addNamedRange: { namedRange: lock } }] };
+    assert.throws(() => runCodeNode(radar, verify, [{ json }], ctxFor({ [configName]: cfg })), /No verified/);
+  }
+});
+
+test('26. Competing sessions, stale release and post-Slack interruption are fail-closed', async () => {
+  const request = (node, receipt) => {
+    const body = named(node).parameters.jsonBody.slice(3, -2);
+    return JSON.parse(new Function('$json', '$', 'return ' + body)(cfg, ctxFor({ [verify]: receipt }).$)).requests[0];
+  };
+  let holder, serial = 0;
+  const h = createIsolatedWf4Harness();
+  const claim = async () => {
+    const { namedRange } = request(acquire).addNamedRange;
+    assert.equal(namedRange.name, 'ChurnRadar_RunLock_v1');
+    assert.equal(namedRange.range.sheetId, 42);
+    if (holder) throw new Error('named range already exists');
+    holder = String(++serial);
+    const json = { spreadsheetId: 'sample', replies: [{ addNamedRange: { namedRange: { ...namedRange, namedRangeId: holder } } }] };
+    return runCodeNode(radar, verify, [{ json }], ctxFor({ [configName]: cfg }))[0].json;
+  };
+  const unlock = receipt => {
+    if (request(release, receipt).deleteNamedRange.namedRangeId === holder) holder = undefined;
+  };
+  const runs = await Promise.allSettled(Array.from({ length: 20 }, claim));
+  const winners = runs.filter(r => r.status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  assert.equal(runs.filter(r => r.reason?.message === 'named range already exists').length, 19);
+  const first = winners[0].value;
+  assert.deepEqual(first.iosAppIds, cfg.iosAppIds);
+  assert.equal(h.runIsolated({ apifyApps: SAMPLE_APPS_3 }).alerted, true);
+  unlock(first);
+  const second = await claim();
+  unlock(first);
+  await assert.rejects(claim, /already exists/);
+  assert.equal(h.runIsolated({ apifyApps: SAMPLE_APPS_3 }).alerted, false);
+  unlock(second);
+  assert.equal(h.stats.openaiCalls, 1);
+  assert.equal(h.stats.slackCalls, 1);
+  const stale = await claim();
+  const interrupted = createIsolatedWf4Harness();
+  assert.match(interrupted.runIsolated({ apifyApps: SAMPLE_APPS_3, failMarkSent: true }).error, /mark-sent/);
+  assert.equal(interrupted.stats.slackCalls, 1);
+  await assert.rejects(claim, /already exists/);
+  // Operator has stopped the interrupted owner and confirmed delivery.
+  for (const row of interrupted.sheetRows) {
+    assert.equal(row.alertStatus, 'dispatching');
+    row.alertStatus = 'sent';
+  }
+  unlock(stale);
+  const resumed = await claim();
+  assert.equal(interrupted.runIsolated({ apifyApps: SAMPLE_APPS_3 }).alerted, false);
+  assert.equal(interrupted.stats.slackCalls, 1);
+  unlock(resumed);
+});
+
+test('27. Native Sheets schema, RAW input, Slack string errors and final collection warnings', () => {
+  const readme = fs.readFileSync(path.resolve(TEMPLATES_DIR, '../README.md'), 'utf8');
+  const header = readme.match(/snapshotDate,platform,[^\n]+?uniqueReviewKey/)[0].split(',');
+  assert.equal(header.length, 25);
+  for (const n of radar.nodes.filter(n => n.type.endsWith('.googleSheets'))) {
+    const p = n.parameters;
+    if (p.operation === 'read') {
+      assert.equal(n.executeOnce, true);
+      continue;
+    }
+    assert.equal(p.options.cellFormat, 'RAW');
+    if (p.operation === 'appendOrUpdate') {
+      assert.deepEqual(p.columns.schema.map(c => c.id), header);
+      assert.deepEqual(p.columns.matchingColumns, ['uniqueReviewKey']);
+    }
+  }
+  for (const name of [acquire, release]) {
+    assert.doesNotMatch(named(name).parameters.jsonBody.slice(3, -2), /}}/);
+  }
+  const digest = { pendingKeys: ['key'], hasCollectionError: true, collectionErrorCount: 2 };
+  const ctx = ctxFor({ 'Prepare Pending Alert Digest': digest });
+  for (const [error, status] of [['ratelimited', 'alert_failed'], ['invalid_auth', 'alert_config_error'], ['ETIMEDOUT', 'alert_ambiguous']]) {
+    const [item] = runCodeNode(radar, 'Prepare Retryable Failed Updates', [{json: {error: 'Slack error: ' + error}}], ctx);
+    assert.equal(item.json.alertStatus, status);
+  }
+  const result = runCodeNode(radar, 'Radar Run Result', [], {
+    $: name => ({ first: () => ({ json: digest }), isExecuted: name.startsWith('Below Threshold') }),
+  })[0].json;
+  assert.equal(result._collectionError, true);
+  assert.equal(result.collectionErrorCount, 2);
+  assert.equal(result.outcome, 'below_threshold');
 });

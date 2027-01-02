@@ -3,8 +3,8 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Cross-Platform iOS + Android 1-Star Bug & Churn Radar (Deduplicated & State-Tracked)\n\n### How it works (Zero Reliance on `workflowStaticData`)\nMonitors 1-star reviews across Apple App Store (iOS) and Google Play Store (Android) in parallel with durable state persisted directly in Google Sheets (`1-Star Radar` tab):\n- **Composite Dedupe Keys**: Uses `reviewId` when present or a deterministic FNV-1a content fingerprint when missing; reconciles legacy sheets without `uniqueReviewKey` or `alertStatus` (treating legacy rows as `sent`).\n- **6-State Alert Lifecycle (`pending -> dispatching -> sent | alert_failed | alert_ambiguous | alert_config_error`)**:\n  1. Only verified `rating === 1` reviews append as `pending` (5-star and missing-rating items are strictly dropped; upstream `reviewFetchStatus === error` is surfaced as `_collectionError` instead of silent 0-alert).\n  2. Before Slack is called, AI triage summary (`aiSummary`, `aiSummaryHash`) and `alertStatus: dispatching` are persisted to Google Sheets. Cache is reused **only when the exact set of pending keys is unchanged**; adding new reviews generates a fresh summary.\n  3. Slack errors (`continueErrorOutput`) are classified into safe codes (never dumping raw error text): transient confirmed non-delivery (`429`/`ratelimited`/`service_unavailable`) -> `alert_failed` (auto-retried); auth/channel config errors (`invalid_auth`, `channel_not_found`, etc.) -> `alert_config_error` (paused until fixed); transport uncertainty (`ETIMEDOUT`, `ECONNRESET`, raw `500`/unknown) -> `alert_ambiguous` (not auto-resent).\n  4. Unknown non-empty `alertStatus` values are quarantined as `unknown_status` (legacy empty `alertStatus` rows still default to `sent`).\n  5. If Slack succeeds and post-Slack `sent` update fails, rows stay `dispatching` (not auto-resent). Flip `dispatching`/`alert_ambiguous`/`alert_config_error` -> `pending` in Sheets only after verifying Slack.\n\n### Concurrency Boundary (No External DB)\nNeither `workflowStaticData` nor Google Sheets provides an atomic distributed lock (`CAS`). Never overlap manual runs with the scheduled cron on the same sheet; use PostgreSQL (`UNIQUE`/`FOR UPDATE`), Redis (`SET NX`), or n8n Queue concurrency=1 for concurrent triggers.\n\n### Setup\n1. Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and attach it to both Apify HTTP nodes.\n2. Edit **Set Target Apps Config** and connect Google Sheets (`1-Star Radar`), OpenAI, and Slack credentials.",
-        "height": 920,
+        "content": "## Cross-Platform iOS + Android 1-Star Bug & Churn Radar (Deduplicated & State-Tracked)\n\n### How it works (Zero Reliance on `workflowStaticData`)\nMonitors 1-star reviews across Apple App Store (iOS) and Google Play Store (Android) in parallel with durable state persisted directly in Google Sheets (`1-Star Radar` tab):\n- **Composite Dedupe Keys**: Uses `reviewId` when present or a deterministic FNV-1a content fingerprint when missing; reconciles legacy sheets without `uniqueReviewKey` or `alertStatus` (treating legacy rows as `sent`).\n- **6-State Alert Lifecycle (`pending -> dispatching -> sent | alert_failed | alert_ambiguous | alert_config_error`)**:\n  1. Only verified `rating === 1` reviews append as `pending` (5-star and missing-rating items are strictly dropped; upstream `reviewFetchStatus === error` is surfaced as `_collectionError` instead of silent 0-alert).\n  2. Before Slack is called, AI triage summary (`aiSummary`, `aiSummaryHash`) and `alertStatus: dispatching` are persisted to Google Sheets. Cache is reused **only when the exact set of pending keys is unchanged**; adding new reviews generates a fresh summary.\n  3. Slack errors (`continueErrorOutput`) are classified into safe codes (never dumping raw error text): transient confirmed non-delivery (`429`/`ratelimited`/`service_unavailable`) -> `alert_failed` (auto-retried); auth/channel config errors (`invalid_auth`, `channel_not_found`, etc.) -> `alert_config_error` (paused until fixed); transport uncertainty (`ETIMEDOUT`, `ECONNRESET`, raw `500`/unknown) -> `alert_ambiguous` (not auto-resent).\n  4. Unknown non-empty `alertStatus` values are quarantined as `unknown_status` (legacy empty `alertStatus` rows still default to `sent`).\n  5. If Slack succeeds and post-Slack `sent` update fails, rows stay `dispatching` (not auto-resent). Flip `dispatching`/`alert_ambiguous`/`alert_config_error` -> `pending` in Sheets only after verifying Slack.\n\n### One execution per spreadsheet\nA duplicate named range stops the competing run before Apify. On interruption, check active runs and Slack before manual recovery (README). Never retry from a failed step or run individual nodes.\n\n### Setup\n1. Assign Header Auth (Authorization: Bearer <YOUR_APIFY_TOKEN>) to both Apify nodes only.\n2. Set radarSpreadsheetId and lockAnchorSheetId (numeric gid of 1-Star Radar). Assign the same Google Sheets OAuth2 credential to both lock requests and all Sheets nodes.\n3. Connect OpenAI and Slack, select the channel, and remove older schedules before activation.",
+        "height": 1230,
         "width": 500,
         "color": 1
       },
@@ -19,7 +19,7 @@
     },
     {
       "parameters": {
-        "content": "### 1. Non-Overlapping Schedule & Dual-Store Fetch\nRuns on a single weekly cron using Header Auth (`Authorization: Bearer`) across iOS & Android.",
+        "content": "### 1. Lock before dual-store fetch\nOnly the execution that created the named range may start collection.",
         "height": 110,
         "width": 860,
         "color": 7
@@ -51,7 +51,7 @@
     },
     {
       "parameters": {
-        "content": "### 3. Sheet-Cached AI Triage, Claim `dispatching`, Slack (`continueErrorOutput`) & State Finalization\nPersists AI summary + `dispatching` in Sheets BEFORE Slack; marks `sent` on success or `alert_failed` (retriable) on confirmed Slack error.",
+        "content": "### 3. Persist dispatching before Slack, then record delivery and release the lock\nOnly confirmed transient rejections are retryable. Check uncertain delivery manually.",
         "height": 110,
         "width": 2340,
         "color": 7
@@ -117,6 +117,18 @@
               "id": "cfg-threshold",
               "name": "minUrgentCount",
               "value": 3,
+              "type": "number"
+            },
+            {
+              "id": "cfg-sheet",
+              "name": "radarSpreadsheetId",
+              "value": "YOUR_GOOGLE_SHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "cfg-gid",
+              "name": "lockAnchorSheetId",
+              "value": 0,
               "type": "number"
             }
           ]
@@ -211,7 +223,7 @@
         "operation": "read",
         "documentId": {
           "__rl": true,
-          "value": "YOUR_GOOGLE_SHEET_ID",
+          "value": "={{ $(\"Set Target Apps Config\").first().json.radarSpreadsheetId }}",
           "mode": "id"
         },
         "sheetName": {
@@ -229,7 +241,8 @@
       "position": [
         1200,
         260
-      ]
+      ],
+      "executeOnce": true
     },
     {
       "parameters": {
@@ -295,7 +308,7 @@
         "operation": "append",
         "documentId": {
           "__rl": true,
-          "value": "YOUR_GOOGLE_SHEET_ID",
+          "value": "={{ $(\"Set Target Apps Config\").first().json.radarSpreadsheetId }}",
           "mode": "id"
         },
         "sheetName": {
@@ -307,7 +320,10 @@
           "mappingMode": "autoMapInputData",
           "value": {}
         },
-        "options": {}
+        "options": {
+          "cellFormat": "RAW",
+          "useAppend": true
+        }
       },
       "id": "log-google-sheets",
       "name": "Log New Reviews to Google Sheets",
@@ -458,7 +474,7 @@
         "operation": "appendOrUpdate",
         "documentId": {
           "__rl": true,
-          "value": "YOUR_GOOGLE_SHEET_ID",
+          "value": "={{ $(\"Set Target Apps Config\").first().json.radarSpreadsheetId }}",
           "mode": "id"
         },
         "sheetName": {
@@ -479,9 +495,238 @@
             "alertBatchId": "={{ $json.alertBatchId }}",
             "alertClaimedAt": "={{ $json.alertClaimedAt }}",
             "alertError": "={{ $json.alertError }}"
-          }
+          },
+          "schema": [
+            {
+              "id": "snapshotDate",
+              "displayName": "snapshotDate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "platform",
+              "displayName": "platform",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appId",
+              "displayName": "appId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appName",
+              "displayName": "appName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "developer",
+              "displayName": "developer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "developerEmail",
+              "displayName": "developerEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appRating",
+              "displayName": "appRating",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "exactInstalls",
+              "displayName": "exactInstalls",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewId",
+              "displayName": "reviewId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewStars",
+              "displayName": "reviewStars",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "issueCategory",
+              "displayName": "issueCategory",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewTitle",
+              "displayName": "reviewTitle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "painPointText",
+              "displayName": "painPointText",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appVersion",
+              "displayName": "appVersion",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewDate",
+              "displayName": "reviewDate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "storeUrl",
+              "displayName": "storeUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertStatus",
+              "displayName": "alertStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertBatchId",
+              "displayName": "alertBatchId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertClaimedAt",
+              "displayName": "alertClaimedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertSentAt",
+              "displayName": "alertSentAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertError",
+              "displayName": "alertError",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aiSummaryHash",
+              "displayName": "aiSummaryHash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aiSummary",
+              "displayName": "aiSummary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "savedAt",
+              "displayName": "savedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "uniqueReviewKey",
+              "displayName": "uniqueReviewKey",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
         },
-        "options": {}
+        "options": {
+          "cellFormat": "RAW"
+        }
       },
       "id": "persist-cache-and-claim",
       "name": "Persist AI Cache & Mark Dispatching in Sheets",
@@ -544,7 +789,7 @@
         "operation": "appendOrUpdate",
         "documentId": {
           "__rl": true,
-          "value": "YOUR_GOOGLE_SHEET_ID",
+          "value": "={{ $(\"Set Target Apps Config\").first().json.radarSpreadsheetId }}",
           "mode": "id"
         },
         "sheetName": {
@@ -562,9 +807,238 @@
             "alertStatus": "={{ $json.alertStatus }}",
             "alertSentAt": "={{ $json.alertSentAt }}",
             "alertError": "={{ $json.alertError }}"
-          }
+          },
+          "schema": [
+            {
+              "id": "snapshotDate",
+              "displayName": "snapshotDate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "platform",
+              "displayName": "platform",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appId",
+              "displayName": "appId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appName",
+              "displayName": "appName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "developer",
+              "displayName": "developer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "developerEmail",
+              "displayName": "developerEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appRating",
+              "displayName": "appRating",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "exactInstalls",
+              "displayName": "exactInstalls",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewId",
+              "displayName": "reviewId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewStars",
+              "displayName": "reviewStars",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "issueCategory",
+              "displayName": "issueCategory",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewTitle",
+              "displayName": "reviewTitle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "painPointText",
+              "displayName": "painPointText",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appVersion",
+              "displayName": "appVersion",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewDate",
+              "displayName": "reviewDate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "storeUrl",
+              "displayName": "storeUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertStatus",
+              "displayName": "alertStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertBatchId",
+              "displayName": "alertBatchId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertClaimedAt",
+              "displayName": "alertClaimedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertSentAt",
+              "displayName": "alertSentAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertError",
+              "displayName": "alertError",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aiSummaryHash",
+              "displayName": "aiSummaryHash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aiSummary",
+              "displayName": "aiSummary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "savedAt",
+              "displayName": "savedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "uniqueReviewKey",
+              "displayName": "uniqueReviewKey",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
         },
-        "options": {}
+        "options": {
+          "cellFormat": "RAW"
+        }
       },
       "id": "mark-sent-sheets",
       "name": "Mark Reviews Notified in Google Sheets",
@@ -577,7 +1051,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const digest = $(\"Prepare Pending Alert Digest\").first()?.json || {};\nconst errObj = $json.error || $json || {};\nconst codeStr = String(errObj.code || errObj.error || \"\").toLowerCase();\nconst msgStr = String(errObj.message || errObj.description || \"\").toLowerCase();\nconst httpCode = Number(errObj.httpCode || errObj.statusCode || errObj.status || 0);\nconst combined = `${codeStr} ${msgStr}`;\n\n// Safe Slack error taxonomy: NEVER copy raw error messages/tokens/IPs into Sheets\nlet alertStatus = \"alert_ambiguous\";\nlet alertError = \"ambiguous_unknown: check Slack channel before changing status to pending\";\n\nif (/etimedout|esockettimedout|timeout|aborterror/.test(combined)) {\n  alertStatus = \"alert_ambiguous\";\n  alertError = \"ambiguous_timeout: verify Slack delivery before resetting to pending\";\n} else if (/econnreset|epipe|socket hang up|econnrefused/.test(combined)) {\n  alertStatus = \"alert_ambiguous\";\n  alertError = \"ambiguous_network_reset: verify Slack delivery before resetting to pending\";\n} else if (httpCode >= 500 || /\\b50[0234]\\b|internal server error|bad gateway|gateway timeout/.test(combined)) {\n  alertStatus = \"alert_ambiguous\";\n  alertError = `ambiguous_http_${httpCode || \"5xx\"}: verify Slack delivery before resetting to pending`;\n} else if (\n  httpCode === 401 ||\n  httpCode === 403 ||\n  httpCode === 404 ||\n  /invalid_auth|not_authed|token_revoked|token_expired|account_inactive|missing_scope|channel_not_found|not_in_channel|is_archived|restricted_action|msg_too_long/.test(combined)\n) {\n  alertStatus = \"alert_config_error\";\n  const matched = combined.match(/invalid_auth|not_authed|token_revoked|token_expired|account_inactive|missing_scope|channel_not_found|not_in_channel|is_archived|restricted_action|msg_too_long/);\n  alertError = `config_${matched ? matched[0] : `http_${httpCode || \"error\"}`}: fix Slack credential/channel then set pending`;\n} else if (\n  httpCode === 429 ||\n  /\\bratelimited\\b|too many requests|service_unavailable/.test(combined)\n) {\n  alertStatus = \"alert_failed\";\n  alertError = httpCode === 429 || /ratelimited/.test(combined)\n    ? \"retryable_ratelimited\"\n    : \"retryable_service_unavailable\";\n}\n\nreturn (digest.pendingKeys || []).map((uniqueReviewKey) => ({\n  json: {\n    uniqueReviewKey,\n    alertStatus,\n    alertError,\n  },\n}));"
+        "jsCode": "const digest = $(\"Prepare Pending Alert Digest\").first()?.json || {};\nconst errObj = $json.error || $json || {};\nconst codeStr = String(errObj.code || errObj.error || \"\").toLowerCase();\nconst msgStr = String(typeof errObj === \"string\" ? errObj : errObj.message || errObj.description || \"\").toLowerCase();\nconst httpCode = Number(errObj.httpCode || errObj.statusCode || errObj.status || 0);\nconst combined = `${codeStr} ${msgStr}`;\n\n// Safe Slack error taxonomy: NEVER copy raw error messages/tokens/IPs into Sheets\nlet alertStatus = \"alert_ambiguous\";\nlet alertError = \"ambiguous_unknown: check Slack channel before changing status to pending\";\n\nif (/etimedout|esockettimedout|timeout|aborterror/.test(combined)) {\n  alertStatus = \"alert_ambiguous\";\n  alertError = \"ambiguous_timeout: verify Slack delivery before resetting to pending\";\n} else if (/econnreset|epipe|socket hang up|econnrefused/.test(combined)) {\n  alertStatus = \"alert_ambiguous\";\n  alertError = \"ambiguous_network_reset: verify Slack delivery before resetting to pending\";\n} else if (httpCode >= 500 || /\\b50[0234]\\b|internal server error|bad gateway|gateway timeout/.test(combined)) {\n  alertStatus = \"alert_ambiguous\";\n  alertError = `ambiguous_http_${httpCode || \"5xx\"}: verify Slack delivery before resetting to pending`;\n} else if (\n  httpCode === 401 ||\n  httpCode === 403 ||\n  httpCode === 404 ||\n  /invalid_auth|not_authed|token_revoked|token_expired|account_inactive|missing_scope|channel_not_found|not_in_channel|is_archived|restricted_action|msg_too_long/.test(combined)\n) {\n  alertStatus = \"alert_config_error\";\n  const matched = combined.match(/invalid_auth|not_authed|token_revoked|token_expired|account_inactive|missing_scope|channel_not_found|not_in_channel|is_archived|restricted_action|msg_too_long/);\n  alertError = `config_${matched ? matched[0] : `http_${httpCode || \"error\"}`}: fix Slack credential/channel then set pending`;\n} else if (\n  httpCode === 429 ||\n  /\\bratelimited\\b|too many requests|service_unavailable/.test(combined)\n) {\n  alertStatus = \"alert_failed\";\n  alertError = httpCode === 429 || /ratelimited/.test(combined)\n    ? \"retryable_ratelimited\"\n    : \"retryable_service_unavailable\";\n}\n\nreturn (digest.pendingKeys || []).map((uniqueReviewKey) => ({\n  json: {\n    uniqueReviewKey,\n    alertStatus,\n    alertError,\n  },\n}));"
       },
       "id": "prepare-failed-updates",
       "name": "Prepare Retryable Failed Updates",
@@ -593,7 +1067,7 @@
         "operation": "appendOrUpdate",
         "documentId": {
           "__rl": true,
-          "value": "YOUR_GOOGLE_SHEET_ID",
+          "value": "={{ $(\"Set Target Apps Config\").first().json.radarSpreadsheetId }}",
           "mode": "id"
         },
         "sheetName": {
@@ -610,9 +1084,238 @@
             "uniqueReviewKey": "={{ $json.uniqueReviewKey }}",
             "alertStatus": "={{ $json.alertStatus }}",
             "alertError": "={{ $json.alertError }}"
-          }
+          },
+          "schema": [
+            {
+              "id": "snapshotDate",
+              "displayName": "snapshotDate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "platform",
+              "displayName": "platform",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appId",
+              "displayName": "appId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appName",
+              "displayName": "appName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "developer",
+              "displayName": "developer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "developerEmail",
+              "displayName": "developerEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appRating",
+              "displayName": "appRating",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "exactInstalls",
+              "displayName": "exactInstalls",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewId",
+              "displayName": "reviewId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewStars",
+              "displayName": "reviewStars",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "issueCategory",
+              "displayName": "issueCategory",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewTitle",
+              "displayName": "reviewTitle",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "painPointText",
+              "displayName": "painPointText",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "appVersion",
+              "displayName": "appVersion",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reviewDate",
+              "displayName": "reviewDate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "storeUrl",
+              "displayName": "storeUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertStatus",
+              "displayName": "alertStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertBatchId",
+              "displayName": "alertBatchId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertClaimedAt",
+              "displayName": "alertClaimedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertSentAt",
+              "displayName": "alertSentAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "alertError",
+              "displayName": "alertError",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aiSummaryHash",
+              "displayName": "aiSummaryHash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aiSummary",
+              "displayName": "aiSummary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "savedAt",
+              "displayName": "savedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "uniqueReviewKey",
+              "displayName": "uniqueReviewKey",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
         },
-        "options": {}
+        "options": {
+          "cellFormat": "RAW"
+        }
       },
       "id": "mark-failed-sheets",
       "name": "Mark Alert Failed (Retriable) in Google Sheets",
@@ -622,6 +1325,82 @@
         4560,
         320
       ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://sheets.googleapis.com/v4/spreadsheets/{{ encodeURIComponent($(\"Set Target Apps Config\").first().json.radarSpreadsheetId) }}:batchUpdate",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({requests:[{addNamedRange:{namedRange:{name:\"ChurnRadar_RunLock_v1\",range:{sheetId:$json.lockAnchorSheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:0,endColumnIndex:1 } } } }] }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "acquire-radar-lock",
+      "name": "Acquire Radar Lock",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        -240
+      ],
+      "executeOnce": true,
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $(\"Set Target Apps Config\").first().json;\nconst lock = $json.replies?.[0]?.addNamedRange?.namedRange;\nif ($json.spreadsheetId !== cfg.radarSpreadsheetId || lock?.name !== 'ChurnRadar_RunLock_v1' ||\n    typeof lock.namedRangeId !== 'string' || !lock.namedRangeId.trim()) {\n  throw new Error('No verified radar lock. Stop before collection.');\n}\nreturn [{ json: { ...cfg, radarLockId: lock.namedRangeId } }];"
+      },
+      "id": "verify-radar-lock",
+      "name": "Verify Radar Lock",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://sheets.googleapis.com/v4/spreadsheets/{{ encodeURIComponent($(\"Set Target Apps Config\").first().json.radarSpreadsheetId) }}:batchUpdate",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({requests:[{deleteNamedRange:{namedRangeId:$(\"Verify Radar Lock\").first().json.radarLockId } }] }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "release-radar-lock",
+      "name": "Release Radar Lock",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4800,
+        260
+      ],
+      "executeOnce": true,
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "name": "Radar Run Result",
+      "id": "radar-run-result",
+      "position": [
+        5040,
+        260
+      ],
+      "typeVersion": 2,
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "const d = $(\"Prepare Pending Alert Digest\").first().json;\nconst outcome = $(\"Below Threshold (Saved Only)\").isExecuted ? \"below_threshold\" :\n  $(\"Prepare Sent Status Updates\").isExecuted ? \"sent\" :\n  $(\"Prepare Retryable Failed Updates\").first().json.alertStatus;\nreturn [{ json: {\n  outcome, lockReleased: true, totalPendingReviews: d.totalPendingReviews,\n  _collectionError: Boolean(d.hasCollectionError), collectionErrorCount: d.collectionErrorCount,\n  collectionErrors: d.collectionErrors, ambiguousDispatchCount: d.ambiguousDispatchCount,\n} }];"
+      }
     }
   ],
   "connections": {
@@ -640,12 +1419,7 @@
       "main": [
         [
           {
-            "node": "Extract iOS 1-Star Reviews",
-            "type": "main",
-            "index": 0
-          },
-          {
-            "node": "Extract Android 1-Star Reviews",
+            "node": "Acquire Radar Lock",
             "type": "main",
             "index": 0
           }
@@ -883,6 +1657,77 @@
         [
           {
             "node": "Mark Alert Failed (Retriable) in Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Radar Lock": {
+      "main": [
+        [
+          {
+            "node": "Extract iOS 1-Star Reviews",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Extract Android 1-Star Reviews",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acquire Radar Lock": {
+      "main": [
+        [
+          {
+            "node": "Verify Radar Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Below Threshold (Saved Only)": {
+      "main": [
+        [
+          {
+            "node": "Release Radar Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Reviews Notified in Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Release Radar Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Alert Failed (Retriable) in Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Release Radar Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release Radar Lock": {
+      "main": [
+        [
+          {
+            "node": "Radar Run Result",
             "type": "main",
             "index": 0
           }
