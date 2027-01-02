@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Daily iOS + Android Top Charts & Developer Lead Tracker\n\n### How it works\nThis workflow captures daily Top Free chart snapshots from both Apple App Store (iOS) and Google Play Store (Android) in parallel without headless browsers or proxies. It fetches live chart rankings, merges both stores, and produces a standardized daily ASO table with a `snapshotDate` column, rank position, rating volume, Android exact install counts, and public developer contact details (`developerEmail`, `developerWebsite`) ready for historical rank tracking.\n\n### Setup\n1. Create a free or paid Apify account and copy your personal API token.\n2. Add `APIFY_TOKEN` to your n8n environment variables.\n3. Optionally update `country` (`us`, `gb`, `kr`, `jp`) and `maxApps` in both **Fetch iOS US Top Free** and **Fetch Android US Top Free**.\n4. Connect Google Sheets, Airtable, or Postgres after **Build Unified ASO Snapshot Table** to append daily snapshots.\n\n### Customization\nSwitch `chartType` to `top-paid` or `top-grossing`, filter Google Play `category` (for example `GAME`, `FINANCE`, or `PRODUCTIVITY`), or adjust the daily trigger time to match your team reporting timezone.",
+        "content": "## Daily iOS + Android Top Charts & Developer Lead Tracker\n\n### How it works\nThis workflow captures daily Top Free chart snapshots from both Apple App Store (iOS) and Google Play Store (Android) in parallel without headless browsers or proxies. It fetches live chart rankings, merges both stores, and produces a standardized daily ASO table with a `snapshotDate` column, rank position, rating volume, Android exact install counts, and public developer contact details (`developerEmail`, `developerWebsite`) ready for historical rank tracking.\n\n### Setup\n1. Create a free or paid Apify account and copy your personal API token.\n2. Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and select it in the HTTP Request node(s).\n3. Optionally update `country` (`us`, `gb`, `kr`, `jp`) and `maxApps` in both **Fetch iOS US Top Free** and **Fetch Android US Top Free**.\n4. Connect Google Sheets, Airtable, or Postgres after **Build Unified ASO Snapshot Table** to append daily snapshots.\n\n### Customization\nSwitch `chartType` to `top-paid` or `top-grossing`, filter Google Play `category` (for example `GAME`, `FINANCE`, or `PRODUCTIVITY`), or adjust the daily trigger time to match your team reporting timezone.",
         "height": 520,
         "width": 440,
         "color": 1
@@ -73,21 +73,14 @@
       "parameters": {
         "method": "POST",
         "url": "https://api.apify.com/v2/acts/kangyou04~apify-appstore-intelligence-mcp/run-sync-get-dataset-items",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "token",
-              "value": "={{ $env.APIFY_TOKEN }}"
-            }
-          ]
-        },
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\n  \"mode\": \"top_charts\",\n  \"chartType\": \"top-free\",\n  \"country\": \"us\",\n  \"maxApps\": 20,\n  \"includeReviews\": false\n}",
         "options": {
           "timeout": 120000
-        }
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
       },
       "id": "ios-charts-call",
       "name": "Fetch iOS US Top Free",
@@ -102,21 +95,14 @@
       "parameters": {
         "method": "POST",
         "url": "https://api.apify.com/v2/acts/kangyou04~apify-google-play-mcp/run-sync-get-dataset-items",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "token",
-              "value": "={{ $env.APIFY_TOKEN }}"
-            }
-          ]
-        },
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\n  \"mode\": \"charts\",\n  \"chartType\": \"top-free\",\n  \"category\": \"APPLICATION\",\n  \"country\": \"us\",\n  \"language\": \"en\",\n  \"maxApps\": 20,\n  \"enrichDetails\": true,\n  \"includeReviews\": false\n}",
         "options": {
           "timeout": 120000
-        }
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
       },
       "id": "android-charts-call",
       "name": "Fetch Android US Top Free",

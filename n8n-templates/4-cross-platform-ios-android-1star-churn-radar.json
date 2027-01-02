@@ -1,11 +1,11 @@
 {
-  "name": "Cross-Platform iOS + Android 1-Star Bug & Churn Radar (AI Triage + Sheets + Slack)",
+  "name": "Cross-Platform iOS + Android 1-Star Bug & Churn Radar (Idempotent AI Triage + Sheets + Slack)",
   "nodes": [
     {
       "parameters": {
-        "content": "## Cross-Platform iOS + Android 1-Star Bug & Churn Radar (AI Triage + Sheets + Slack)\n\n### How it works\nThis workflow automates weekly mobile app quality monitoring across both Apple App Store (iOS) and Google Play Store (Android) in parallel without headless browsers or proxies. A central Config node feeds target app IDs into two lightweight Apify extraction requests filtered to 1-star reviews. The workflow merges both feeds, normalizes and deduplicates reviews into a single schema with heuristic bug categories (`crash`, `billing`, `login`, `performance`), archives every row to Google Sheets, checks an alert threshold, generates an AI root-cause triage summary when complaints spike, and posts an actionable digest to Slack.\n\n### Setup\n1. Create a free or paid Apify account and add `APIFY_TOKEN` to your n8n environment variables.\n2. Open **Set Target Apps Config** and replace the sample iOS numeric ID (`1232780281`), Android package ID (`notion.id`), `country`, and `minUrgentCount` threshold.\n3. Connect your **Google Sheets** credential and select your spreadsheet/tab in **Log 1-Star Reviews to Google Sheets**.\n4. Connect your **OpenAI** credential in **AI Root-Cause Triage Summary** and your **Slack** credential + channel in **Send Urgent Bug Radar to Slack**.\n\n### Customization\nAdjust the cron trigger to run daily right after app releases, add multiple competitor IDs in **Set Target Apps Config**, or swap Slack for Notion, Linear, or Jira to auto-file bug tickets.",
-        "height": 620,
-        "width": 440,
+        "content": "## Cross-Platform iOS + Android 1-Star Bug & Churn Radar (Idempotent AI Triage + Sheets + Slack)\n\n### How it works\nMonitors 1-star reviews across Apple App Store (iOS) and Google Play Store (Android) in parallel with full cross-run idempotency. A workflow lock prevents overlapping runs from double-writing. Reviews receive a stable composite `uniqueReviewKey` (using `reviewId` when present, or a deterministic content fingerprint when missing) and are reconciled against existing Google Sheets rows—including legacy sheets without `uniqueReviewKey` or `alertStatus`. Only new rows are appended (`alertStatus: pending`). Storage state and alert state are decoupled: if OpenAI or Slack fails, saved rows stay `pending` and are retried on the next run without duplicate sheet rows or duplicate OpenAI calls (via summary caching). Once Slack succeeds, rows are marked `alertStatus: sent`.\n\n### Setup\n1. Create an n8n **Header Auth** credential with `Name: Authorization` and `Value: Bearer <YOUR_APIFY_TOKEN>`, and attach it to both Apify HTTP Request nodes (never put tokens in URL query parameters).\n2. Edit **Set Target Apps Config** with your iOS numeric IDs, Android package IDs, `country`, and `minUrgentCount`.\n3. Connect Google Sheets (`1-Star Radar` tab), OpenAI, and Slack credentials in their respective nodes.\n\n### Customization\nAdjust the schedule trigger for daily post-release checks, add competitor IDs in **Set Target Apps Config**, or swap Slack for Notion, Linear, or Jira.",
+        "height": 680,
+        "width": 460,
         "color": 1
       },
       "id": "overview-note",
@@ -13,56 +13,56 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        -460,
-        0
+        -520,
+        -40
       ]
     },
     {
       "parameters": {
-        "content": "### 1. Config & Dual-Store Extraction\nEdit app IDs and thresholds once in **Set Target Apps Config**, then query iOS and Android 1-star reviews in parallel.",
+        "content": "### 1. Run Lock & Config\nAcquires a TTL workflow lock (`staticData`) so concurrent executions exit cleanly without duplicate writes or alerts.",
         "height": 110,
-        "width": 520,
+        "width": 660,
         "color": 7
       },
-      "id": "section-extract-note",
-      "name": "Extraction Section Note",
+      "id": "note-lock",
+      "name": "Lock & Config Section Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        200,
-        0
+        0,
+        -40
       ]
     },
     {
       "parameters": {
-        "content": "### 2. Normalize, Dedupe & Archive\nUnifies both store payloads, deduplicates review IDs, tags issue types, logs raw rows to Google Sheets, and builds a weekly digest.",
+        "content": "### 2. Dual-Store Fetch & Reconcile\nCalls iOS & Android Apify endpoints using Header Auth (`Authorization: Bearer`), computes stable composite keys, and reconciles with existing/legacy sheet rows.",
         "height": 110,
-        "width": 720,
+        "width": 920,
         "color": 7
       },
-      "id": "section-normalize-note",
-      "name": "Normalize Section Note",
+      "id": "note-extract",
+      "name": "Extract & Reconcile Section Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        780,
-        0
+        720,
+        -40
       ]
     },
     {
       "parameters": {
-        "content": "### 3. Alert Gate, AI Triage & Slack Digest\nTriggers AI root-cause clustering and Slack notifications only when 1-star review volume meets your configured alert threshold.",
+        "content": "### 3. Save First, Cache AI Triage, Alert & Mark Sent\nAppends only new rows (`pending`), reuses cached AI triage if retrying a Slack outage, and updates `alertStatus: sent` only after Slack succeeds.",
         "height": 110,
-        "width": 720,
+        "width": 1260,
         "color": 7
       },
-      "id": "section-alert-note",
-      "name": "Alert Section Note",
+      "id": "note-alert",
+      "name": "Save & Alert Section Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        1560,
-        0
+        1700,
+        -40
       ]
     },
     {
@@ -82,7 +82,64 @@
       "typeVersion": 1.2,
       "position": [
         20,
-        320
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData(\"global\");\nconst now = Date.now();\nconst ttlMs = 5 * 60 * 1000;\nif (staticData.lockExpiresAt && now < Number(staticData.lockExpiresAt)) {\n  return [{ json: { lockAcquired: false, lockOwnerId: null, reason: \"Concurrent run already active\" } }];\n}\nconst runId = `run_${now}_${Math.random().toString(36).slice(2, 8)}`;\nstaticData.lockOwnerId = runId;\nstaticData.lockExpiresAt = now + ttlMs;\nreturn [{ json: { lockAcquired: true, lockOwnerId: runId } }];"
+      },
+      "id": "acquire-lock",
+      "name": "Acquire Run Lock",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-lock",
+              "leftValue": "={{ $json.lockAcquired }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-lock",
+      "name": "Check Run Lock",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        260
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "skip-concurrent",
+      "name": "Skip Concurrent Run",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        460,
+        500
       ]
     },
     {
@@ -128,23 +185,16 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        240,
-        320
+        720,
+        240
       ]
     },
     {
       "parameters": {
         "method": "POST",
         "url": "https://api.apify.com/v2/acts/kangyou04~apify-appstore-intelligence-mcp/run-sync-get-dataset-items",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "token",
-              "value": "={{ $env.APIFY_TOKEN }}"
-            }
-          ]
-        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ mode: \"app_ids\", appIds: $json.iosAppIds, country: $json.country, maxApps: 5, includeReviews: true, maxReviewsPerApp: $json.maxReviewsPerApp, ratingFilter: 1 }) }}",
@@ -157,23 +207,16 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        500,
-        200
+        960,
+        140
       ]
     },
     {
       "parameters": {
         "method": "POST",
         "url": "https://api.apify.com/v2/acts/kangyou04~apify-google-play-mcp/run-sync-get-dataset-items",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "token",
-              "value": "={{ $env.APIFY_TOKEN }}"
-            }
-          ]
-        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ mode: \"details\", appIds: $json.androidAppIds, country: $json.country, language: \"en\", maxApps: 5, enrichDetails: true, includeReviews: true, maxReviewsPerApp: $json.maxReviewsPerApp, reviewSort: \"newest\", ratingFilter: 1 }) }}",
@@ -186,8 +229,8 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        500,
-        440
+        960,
+        380
       ]
     },
     {
@@ -199,21 +242,105 @@
       "type": "n8n-nodes-base.merge",
       "typeVersion": 3,
       "position": [
-        780,
-        320
+        1200,
+        260
       ]
     },
     {
       "parameters": {
-        "jsCode": "const seen = new Set();\nconst rows = [];\nconst classifyIssue = (text) => {\n  const s = String(text || \"\").toLowerCase();\n  if (/crash|freeze|blank|black screen|stuck|bug|broken/.test(s)) return \"crash_or_bug\";\n  if (/charge|billing|subscription|refund|cancel|paywall|price/.test(s)) return \"billing_or_paywall\";\n  if (/login|sign in|password|otp|account|locked/.test(s)) return \"auth_or_login\";\n  if (/slow|lag|battery|sync|load/.test(s)) return \"performance_or_sync\";\n  return \"other_ux\";\n};\nconst snapshotDate = new Date().toISOString().slice(0, 10);\nfor (const item of items) {\n  const app = item.json || {};\n  const isIos = Boolean(app.appStoreUrl);\n  const platform = isIos ? \"iOS\" : \"Android\";\n  const appName = isIos ? app.name : app.title;\n  const storeUrl = isIos ? app.appStoreUrl : app.storeUrl;\n  const developer = isIos ? app.developerName : app.developer;\n  for (const rev of (app.reviews || [])) {\n    const dedupeKey = `${platform}:${rev.reviewId || rev.id || \"\"}`;\n    if (seen.has(dedupeKey)) continue;\n    seen.add(dedupeKey);\n    const painPointText = isIos ? (rev.body || \"\") : (rev.text || \"\");\n    rows.push({\n      json: {\n        snapshotDate,\n        platform,\n        appId: app.appId || null,\n        appName: appName || null,\n        developer: developer || null,\n        developerEmail: app.developerEmail || null,\n        appRating: app.rating ?? null,\n        exactInstalls: app.exactInstalls || null,\n        reviewId: rev.reviewId || null,\n        reviewStars: rev.rating ?? 1,\n        issueCategory: classifyIssue(`${rev.title || \"\"} ${painPointText}`),\n        reviewTitle: rev.title || null,\n        painPointText,\n        appVersion: rev.appVersion || app.version || null,\n        reviewDate: rev.updatedAt || null,\n        storeUrl: storeUrl || null\n      }\n    });\n  }\n}\nreturn rows;"
+        "jsCode": "const fnv1aHex = (str) => {\n  let h = 0x811c9dc5;\n  for (let i = 0; i < str.length; i++) {\n    h ^= str.charCodeAt(i);\n    h = Math.imul(h, 0x01000193);\n  }\n  return (h >>> 0).toString(16).padStart(8, \"0\");\n};\nconst norm = (v) => String(v ?? \"\").trim().toLowerCase().replace(/\\s+/g, \" \");\nconst buildReviewKey = (r) => {\n  const platform = String(r.platform || \"unknown\").trim();\n  const appId = String(r.appId || \"unknown\").trim();\n  const rawId = String(r.reviewId ?? r.id ?? \"\").trim();\n  if (rawId) return `${platform}:${appId}:id:${rawId}`;\n  const datePart = String(r.reviewDate ?? r.updatedAt ?? \"\").trim().slice(0, 10);\n  const textPart = norm(`${r.reviewTitle ?? r.title ?? \"\"}|${r.painPointText ?? r.body ?? r.text ?? \"\"}`);\n  return `${platform}:${appId}:fp:${datePart}:${fnv1aHex(textPart)}`;\n};\nconst seen = new Set();\nconst rows = [];\nconst classifyIssue = (text) => {\n  const s = String(text || \"\").toLowerCase();\n  if (/crash|freeze|blank|black screen|stuck|bug|broken/.test(s)) return \"crash_or_bug\";\n  if (/charge|billing|subscription|refund|cancel|paywall|price/.test(s)) return \"billing_or_paywall\";\n  if (/login|sign in|password|otp|account|locked/.test(s)) return \"auth_or_login\";\n  if (/slow|lag|battery|sync|load/.test(s)) return \"performance_or_sync\";\n  return \"other_ux\";\n};\nconst nowIso = new Date().toISOString();\nconst snapshotDate = nowIso.slice(0, 10);\nfor (const item of items) {\n  const app = item.json || {};\n  const isIos = Boolean(app.appStoreUrl);\n  const platform = isIos ? \"iOS\" : \"Android\";\n  const appName = isIos ? app.name : app.title;\n  const storeUrl = isIos ? app.appStoreUrl : app.storeUrl;\n  const developer = isIos ? app.developerName : app.developer;\n  for (const rev of (app.reviews || [])) {\n    const painPointText = isIos ? (rev.body || \"\") : (rev.text || \"\");\n    const record = {\n      snapshotDate,\n      platform,\n      appId: app.appId || \"unknown\",\n      appName: appName || null,\n      developer: developer || null,\n      developerEmail: app.developerEmail || null,\n      appRating: app.rating ?? null,\n      exactInstalls: app.exactInstalls || null,\n      reviewId: rev.reviewId || rev.id || null,\n      reviewStars: rev.rating ?? 1,\n      issueCategory: classifyIssue(`${rev.title || \"\"} ${painPointText}`),\n      reviewTitle: rev.title || null,\n      painPointText,\n      appVersion: rev.appVersion || app.version || null,\n      reviewDate: rev.updatedAt || null,\n      storeUrl: storeUrl || null,\n      alertStatus: \"pending\",\n      alertSentAt: \"\",\n      savedAt: nowIso,\n    };\n    record.uniqueReviewKey = buildReviewKey(record);\n    if (seen.has(record.uniqueReviewKey)) continue;\n    seen.add(record.uniqueReviewKey);\n    rows.push({ json: record });\n  }\n}\nreturn rows.length > 0 ? rows : [{ json: { _emptyBatch: true } }];"
       },
       "id": "normalize-1star-radar",
-      "name": "Normalize & Deduplicate Reviews",
+      "name": "Normalize & Build Composite Keys",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1020,
-        320
+        1420,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "1-Star Radar",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "alwaysOutputData": true,
+      "id": "read-existing-sheet",
+      "name": "Read Existing Sheet Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1640,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fnv1aHex = (str) => {\n  let h = 0x811c9dc5;\n  for (let i = 0; i < str.length; i++) {\n    h ^= str.charCodeAt(i);\n    h = Math.imul(h, 0x01000193);\n  }\n  return (h >>> 0).toString(16).padStart(8, \"0\");\n};\nconst norm = (v) => String(v ?? \"\").trim().toLowerCase().replace(/\\s+/g, \" \");\nconst buildReviewKey = (r) => {\n  const platform = String(r.platform || \"unknown\").trim();\n  const appId = String(r.appId || \"unknown\").trim();\n  const rawId = String(r.reviewId ?? r.id ?? \"\").trim();\n  if (rawId) return `${platform}:${appId}:id:${rawId}`;\n  const datePart = String(r.reviewDate ?? r.updatedAt ?? \"\").trim().slice(0, 10);\n  const textPart = norm(`${r.reviewTitle ?? r.title ?? \"\"}|${r.painPointText ?? r.body ?? r.text ?? \"\"}`);\n  return `${platform}:${appId}:fp:${datePart}:${fnv1aHex(textPart)}`;\n};\nconst normalizedItems = $(\"Normalize & Build Composite Keys\").all().map((i) => i.json).filter((r) => !r._emptyBatch);\nconst existingRows = items.map((i) => i.json).filter((r) => r && (r.uniqueReviewKey || r.platform || r.painPointText));\nconst existingByKey = new Map();\nfor (const row of existingRows) {\n  const key = String(row.uniqueReviewKey || \"\").trim() || buildReviewKey(row);\n  // Legacy rows without alertStatus are treated as already sent so migration never re-alerts old rows\n  const alertStatus = row.alertStatus === \"pending\" ? \"pending\" : \"sent\";\n  existingByKey.set(key, { ...row, uniqueReviewKey: key, alertStatus });\n}\nconst newRowsToSave = [];\nconst pendingMap = new Map();\nfor (const [key, row] of existingByKey.entries()) {\n  if (row.alertStatus === \"pending\") pendingMap.set(key, row);\n}\nfor (const row of normalizedItems) {\n  const existing = existingByKey.get(row.uniqueReviewKey);\n  if (!existing) {\n    newRowsToSave.push(row);\n    pendingMap.set(row.uniqueReviewKey, row);\n  } else if (existing.alertStatus === \"pending\") {\n    pendingMap.set(row.uniqueReviewKey, existing);\n  }\n}\nconst pendingAlertRows = Array.from(pendingMap.values());\nreturn [{ json: { newRowCount: newRowsToSave.length, pendingAlertCount: pendingAlertRows.length, newRowsToSave, pendingAlertRows } }];"
+      },
+      "id": "reconcile-state",
+      "name": "Reconcile New & Pending Reviews",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-new",
+              "leftValue": "={{ $json.newRowCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-new-rows",
+      "name": "Has New Reviews to Save?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2120,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return ($json.newRowsToSave || []).map((row) => ({ json: row }));"
+      },
+      "id": "expand-new-rows",
+      "name": "Expand New Rows for Sheets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2360,
+        160
       ]
     },
     {
@@ -236,25 +363,25 @@
         "options": {}
       },
       "id": "log-google-sheets",
-      "name": "Log 1-Star Reviews to Google Sheets",
+      "name": "Log New Reviews to Google Sheets",
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.5,
       "position": [
-        1280,
-        200
+        2600,
+        160
       ]
     },
     {
       "parameters": {
-        "jsCode": "const cfg = $(\"Set Target Apps Config\").first()?.json || {};\nconst minUrgentCount = Number(cfg.minUrgentCount || 3);\nconst reviews = items.map((i) => i.json);\nconst byPlatform = { iOS: 0, Android: 0 };\nconst byCategory = {};\nconst byVersion = {};\nfor (const r of reviews) {\n  if (r.platform === \"iOS\") byPlatform.iOS += 1;\n  else byPlatform.Android += 1;\n  byCategory[r.issueCategory] = (byCategory[r.issueCategory] || 0) + 1;\n  const verKey = `${r.platform} v${r.appVersion || \"unknown\"}`;\n  byVersion[verKey] = (byVersion[verKey] || 0) + 1;\n}\nconst topSamples = reviews.slice(0, 12).map((r) => `[${r.platform} | ${r.issueCategory} | v${r.appVersion || \"?\"}] ${r.painPointText.slice(0, 220)}`).join(\"\\n\");\nreturn [{\n  json: {\n    snapshotDate: new Date().toISOString().slice(0, 10),\n    total1StarReviews: reviews.length,\n    minUrgentCount,\n    iosCount: byPlatform.iOS,\n    androidCount: byPlatform.Android,\n    categoryBreakdown: byCategory,\n    versionBreakdown: byVersion,\n    sampleQuotesForAI: topSamples\n  }\n}];"
+        "jsCode": "const fnv1aHex = (str) => {\n  let h = 0x811c9dc5;\n  for (let i = 0; i < str.length; i++) {\n    h ^= str.charCodeAt(i);\n    h = Math.imul(h, 0x01000193);\n  }\n  return (h >>> 0).toString(16).padStart(8, \"0\");\n};\nconst norm = (v) => String(v ?? \"\").trim().toLowerCase().replace(/\\s+/g, \" \");\nconst buildReviewKey = (r) => {\n  const platform = String(r.platform || \"unknown\").trim();\n  const appId = String(r.appId || \"unknown\").trim();\n  const rawId = String(r.reviewId ?? r.id ?? \"\").trim();\n  if (rawId) return `${platform}:${appId}:id:${rawId}`;\n  const datePart = String(r.reviewDate ?? r.updatedAt ?? \"\").trim().slice(0, 10);\n  const textPart = norm(`${r.reviewTitle ?? r.title ?? \"\"}|${r.painPointText ?? r.body ?? r.text ?? \"\"}`);\n  return `${platform}:${appId}:fp:${datePart}:${fnv1aHex(textPart)}`;\n};\nconst cfg = $(\"Set Target Apps Config\").first()?.json || {};\nconst state = $(\"Reconcile New & Pending Reviews\").first()?.json || {};\nconst minUrgentCount = Number(cfg.minUrgentCount || 3);\nconst pending = state.pendingAlertRows || [];\nconst byPlatform = { iOS: 0, Android: 0 };\nconst byCategory = {};\nconst byVersion = {};\nfor (const r of pending) {\n  if (r.platform === \"iOS\") byPlatform.iOS += 1;\n  else byPlatform.Android += 1;\n  const cat = r.issueCategory || \"other_ux\";\n  byCategory[cat] = (byCategory[cat] || 0) + 1;\n  const verKey = `${r.platform} v${r.appVersion || \"unknown\"}`;\n  byVersion[verKey] = (byVersion[verKey] || 0) + 1;\n}\nconst pendingKeys = pending.map((r) => r.uniqueReviewKey).sort();\nconst pendingKeysHash = fnv1aHex(pendingKeys.join(\"|\"));\nconst staticData = $getWorkflowStaticData(\"global\");\nstaticData.aiSummaryCache = staticData.aiSummaryCache || {};\nconst cachedSummary = staticData.aiSummaryCache[pendingKeysHash] || \"\";\nconst topSamples = pending.slice(0, 12).map((r) => `[${r.platform} | ${r.issueCategory || \"other_ux\"} | v${r.appVersion || \"?\"}] ${String(r.painPointText || \"\").slice(0, 220)}`).join(\"\\n\");\nreturn [{\n  json: {\n    snapshotDate: new Date().toISOString().slice(0, 10),\n    totalPendingReviews: pending.length,\n    minUrgentCount,\n    iosCount: byPlatform.iOS,\n    androidCount: byPlatform.Android,\n    categoryBreakdown: byCategory,\n    versionBreakdown: byVersion,\n    pendingKeys,\n    pendingKeysHash,\n    hasCachedSummary: Boolean(cachedSummary),\n    aiSummary: cachedSummary,\n    sampleQuotesForAI: topSamples,\n  }\n}];"
       },
-      "id": "aggregate-digest",
-      "name": "Aggregate Weekly Churn Digest",
+      "id": "prepare-digest",
+      "name": "Prepare Pending Alert Digest",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1280,
-        440
+        2840,
+        260
       ]
     },
     {
@@ -269,7 +396,7 @@
           "conditions": [
             {
               "id": "cond-threshold",
-              "leftValue": "={{ $json.total1StarReviews }}",
+              "leftValue": "={{ $json.totalPendingReviews }}",
               "rightValue": "={{ $json.minUrgentCount }}",
               "operator": {
                 "type": "number",
@@ -286,8 +413,41 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1560,
-        440
+        3080,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-cache",
+              "leftValue": "={{ $json.hasCachedSummary }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-ai-cache",
+      "name": "Has Cached AI Summary?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3320,
+        160
       ]
     },
     {
@@ -307,7 +467,7 @@
             },
             {
               "role": "user",
-              "content": "=Date: {{ $json.snapshotDate }}\nTotal 1-Star Reviews: {{ $json.total1StarReviews }} (iOS: {{ $json.iosCount }}, Android: {{ $json.androidCount }})\nCategories: {{ JSON.stringify($json.categoryBreakdown) }}\nVersions: {{ JSON.stringify($json.versionBreakdown) }}\n\nSample Reviews:\n{{ $json.sampleQuotesForAI }}"
+              "content": "=Date: {{ $json.snapshotDate }}\nPending 1-Star Reviews: {{ $json.totalPendingReviews }} (iOS: {{ $json.iosCount }}, Android: {{ $json.androidCount }})\nCategories: {{ JSON.stringify($json.categoryBreakdown) }}\nVersions: {{ JSON.stringify($json.versionBreakdown) }}\n\nSample Reviews:\n{{ $json.sampleQuotesForAI }}"
             }
           ]
         },
@@ -318,8 +478,21 @@
       "type": "@n8n/n8n-nodes-langchain.openAi",
       "typeVersion": 1.8,
       "position": [
-        1840,
-        340
+        3560,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const digest = $(\"Prepare Pending Alert Digest\").first()?.json || {};\nconst summary = $json.message?.content || $json.text || digest.aiSummary || \"See Google Sheet for full rows.\";\nconst staticData = $getWorkflowStaticData(\"global\");\nstaticData.aiSummaryCache = staticData.aiSummaryCache || {};\nif (digest.pendingKeysHash) staticData.aiSummaryCache[digest.pendingKeysHash] = summary;\nreturn [{ json: { ...digest, aiSummary: summary } }];"
+      },
+      "id": "cache-ai-summary",
+      "name": "Cache AI Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3800,
+        260
       ]
     },
     {
@@ -330,7 +503,7 @@
           "value": "YOUR_SLACK_CHANNEL_ID",
           "mode": "id"
         },
-        "text": "=*Weekly iOS + Android 1-Star Bug & Churn Radar ({{ $(\"Aggregate Weekly Churn Digest\").item.json.snapshotDate }})*\n• Total 1-Star Reviews: *{{ $(\"Aggregate Weekly Churn Digest\").item.json.total1StarReviews }}* (iOS: {{ $(\"Aggregate Weekly Churn Digest\").item.json.iosCount }} | Android: {{ $(\"Aggregate Weekly Churn Digest\").item.json.androidCount }})\n• Categories: `{{ JSON.stringify($(\"Aggregate Weekly Churn Digest\").item.json.categoryBreakdown) }}`\n\n*AI Root-Cause Triage:*\n{{ $json.message?.content || $json.text || \"See Google Sheet for full rows.\" }}",
+        "text": "=*Weekly iOS + Android 1-Star Bug & Churn Radar ({{ $json.snapshotDate }})*\n• Pending 1-Star Reviews: *{{ $json.totalPendingReviews }}* (iOS: {{ $json.iosCount }} | Android: {{ $json.androidCount }})\n• Categories: `{{ JSON.stringify($json.categoryBreakdown) }}`\n\n*AI Root-Cause Triage:*\n{{ $json.aiSummary }}",
         "otherOptions": {}
       },
       "id": "slack-alert",
@@ -338,19 +511,69 @@
       "type": "n8n-nodes-base.slack",
       "typeVersion": 2.2,
       "position": [
-        2120,
-        340
+        4040,
+        160
       ]
     },
     {
-      "parameters": {},
-      "id": "below-threshold-noop",
-      "name": "Below Threshold (No Alert)",
-      "type": "n8n-nodes-base.noOp",
-      "typeVersion": 1,
+      "parameters": {
+        "jsCode": "const digest = $(\"Prepare Pending Alert Digest\").first()?.json || {};\nconst sentAt = new Date().toISOString();\nreturn (digest.pendingKeys || []).map((uniqueReviewKey) => ({ json: { uniqueReviewKey, alertStatus: \"sent\", alertSentAt: sentAt } }));"
+      },
+      "id": "prepare-sent-updates",
+      "name": "Prepare Sent Status Updates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
-        1840,
-        560
+        4280,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "1-Star Radar",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [
+            "uniqueReviewKey"
+          ],
+          "value": {
+            "uniqueReviewKey": "={{ $json.uniqueReviewKey }}",
+            "alertStatus": "={{ $json.alertStatus }}",
+            "alertSentAt": "={{ $json.alertSentAt }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "mark-sent-sheets",
+      "name": "Mark Reviews Notified in Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        4520,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const lock = $(\"Acquire Run Lock\").first()?.json || {};\nconst digest = $(\"Prepare Pending Alert Digest\").first()?.json || {};\nconst staticData = $getWorkflowStaticData(\"global\");\nif (digest.pendingKeysHash && staticData.aiSummaryCache && items.some((i) => i.json?.alertStatus === \"sent\")) {\n  delete staticData.aiSummaryCache[digest.pendingKeysHash];\n}\nif (lock.lockOwnerId && staticData.lockOwnerId === lock.lockOwnerId) {\n  staticData.lockOwnerId = null;\n  staticData.lockExpiresAt = 0;\n}\nreturn [{ json: { released: true, lockOwnerId: lock.lockOwnerId || null } }];"
+      },
+      "id": "release-lock",
+      "name": "Release Run Lock",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4760,
+        260
       ]
     }
   ],
@@ -359,7 +582,36 @@
       "main": [
         [
           {
+            "node": "Acquire Run Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acquire Run Lock": {
+      "main": [
+        [
+          {
+            "node": "Check Run Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Run Lock": {
+      "main": [
+        [
+          {
             "node": "Set Target Apps Config",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Concurrent Run",
             "type": "main",
             "index": 0
           }
@@ -408,30 +660,87 @@
       "main": [
         [
           {
-            "node": "Normalize & Deduplicate Reviews",
+            "node": "Normalize & Build Composite Keys",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Normalize & Deduplicate Reviews": {
+    "Normalize & Build Composite Keys": {
       "main": [
         [
           {
-            "node": "Log 1-Star Reviews to Google Sheets",
-            "type": "main",
-            "index": 0
-          },
-          {
-            "node": "Aggregate Weekly Churn Digest",
+            "node": "Read Existing Sheet Rows",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Aggregate Weekly Churn Digest": {
+    "Read Existing Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Reconcile New & Pending Reviews",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile New & Pending Reviews": {
+      "main": [
+        [
+          {
+            "node": "Has New Reviews to Save?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New Reviews to Save?": {
+      "main": [
+        [
+          {
+            "node": "Expand New Rows for Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Pending Alert Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand New Rows for Sheets": {
+      "main": [
+        [
+          {
+            "node": "Log New Reviews to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log New Reviews to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Prepare Pending Alert Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Pending Alert Digest": {
       "main": [
         [
           {
@@ -446,14 +755,32 @@
       "main": [
         [
           {
-            "node": "AI Root-Cause Triage Summary",
+            "node": "Has Cached AI Summary?",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Below Threshold (No Alert)",
+            "node": "Release Run Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Cached AI Summary?": {
+      "main": [
+        [
+          {
+            "node": "Send Urgent Bug Radar to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Root-Cause Triage Summary",
             "type": "main",
             "index": 0
           }
@@ -464,7 +791,51 @@
       "main": [
         [
           {
+            "node": "Cache AI Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cache AI Summary": {
+      "main": [
+        [
+          {
             "node": "Send Urgent Bug Radar to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Urgent Bug Radar to Slack": {
+      "main": [
+        [
+          {
+            "node": "Prepare Sent Status Updates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Sent Status Updates": {
+      "main": [
+        [
+          {
+            "node": "Mark Reviews Notified in Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Reviews Notified in Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Release Run Lock",
             "type": "main",
             "index": 0
           }

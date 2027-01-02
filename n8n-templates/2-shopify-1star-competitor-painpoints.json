@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Overview\nMonitors Shopify App Store pricing tiers and 1-star merchant reviews to surface competitor churn triggers weekly.\n\n**Setup:** Set `APIFY_TOKEN` in n8n environment variables, edit `searchQuery` in the HTTP Request node, and connect Google Sheets, Notion, or Slack downstream.",
+        "content": "## Overview\nMonitors Shopify App Store pricing tiers and 1-star merchant reviews to surface competitor churn triggers weekly.\n\n**Setup:** Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and select it in the HTTP Request node(s), edit `searchQuery` in the HTTP Request node, and connect Google Sheets, Notion, or Slack downstream.",
         "height": 200,
         "width": 320,
         "color": 7
@@ -12,40 +12,52 @@
       "name": "Overview Sticky Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [-140, 220]
+      "position": [
+        -140,
+        220
+      ]
     },
     {
       "parameters": {
         "rule": {
-          "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1" }]
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1"
+            }
+          ]
         }
       },
       "id": "weekly-trigger",
       "name": "Weekly Monday 9AM Trigger",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [240, 300]
+      "position": [
+        240,
+        300
+      ]
     },
     {
       "parameters": {
         "method": "POST",
         "url": "https://api.apify.com/v2/acts/kangyou04~apify-shopify-apps-mcp/run-sync-get-dataset-items",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            { "name": "token", "value": "={{ $env.APIFY_TOKEN }}" }
-          ]
-        },
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\n  \"searchQuery\": \"email marketing\",\n  \"maxApps\": 10,\n  \"includeReviews\": true,\n  \"maxReviewsPerApp\": 5,\n  \"ratingFilter\": 1\n}",
-        "options": { "timeout": 120000 }
+        "options": {
+          "timeout": 120000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
       },
       "id": "apify-shopify-call",
       "name": "Extract Shopify Pricing & 1-Star Reviews",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, 300]
+      "position": [
+        520,
+        300
+      ]
     },
     {
       "parameters": {
@@ -55,12 +67,37 @@
       "name": "Flatten 1-Star Pain Points",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [800, 300]
+      "position": [
+        800,
+        300
+      ]
     }
   ],
   "connections": {
-    "Weekly Monday 9AM Trigger": { "main": [[{ "node": "Extract Shopify Pricing & 1-Star Reviews", "type": "main", "index": 0 }]] },
-    "Extract Shopify Pricing & 1-Star Reviews": { "main": [[{ "node": "Flatten 1-Star Pain Points", "type": "main", "index": 0 }]] }
+    "Weekly Monday 9AM Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extract Shopify Pricing & 1-Star Reviews",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Shopify Pricing & 1-Star Reviews": {
+      "main": [
+        [
+          {
+            "node": "Flatten 1-Star Pain Points",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
   },
-  "settings": { "executionOrder": "v1" }
+  "settings": {
+    "executionOrder": "v1"
+  }
 }
