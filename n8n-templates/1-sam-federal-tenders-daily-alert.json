@@ -1,9 +1,9 @@
 {
-  "name": "Daily US Federal Tenders (SAM.gov + USASpending Award Benchmarks) to Slack",
+  "name": "Daily US Federal Tenders (SAM.gov + USASpending Award Benchmarks) Alert Formatter",
   "nodes": [
     {
       "parameters": {
-        "content": "## Overview\nPulls active US federal tenders from SAM.gov and enriches each notice with USASpending.gov past 12-month award benchmarks.\n\n**Setup:** Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and select it in the HTTP Request node(s), customize `naicsCode` / `setAside`, then connect Slack or Email to the final node.",
+        "content": "## Overview\nPulls active US federal tenders from SAM.gov, enriches each notice with USASpending.gov past 12-month award benchmarks, and formats Slack/Email-ready alert messages.\n\n**Setup:** Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and select it in the HTTP Request node(s), customize `naicsCode` / `setAside`, then attach your Slack or Email delivery node after **Format Bid Alert Message** (no Slack/Email node is pre-wired in this template).",
         "height": 200,
         "width": 320,
         "color": 7

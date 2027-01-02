@@ -61,7 +61,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const rows = [];\nfor (const item of items) {\n  const app = item.json;\n  for (const rev of (app.reviews || [])) {\n    rows.push({\n      json: {\n        appName: app.name,\n        handle: app.handle,\n        rating: app.rating,\n        pricingSummary: app.pricingSummary,\n        reviewDate: rev.reviewDate,\n        reviewStars: rev.rating,\n        painPointText: rev.body,\n        appUrl: app.appUrl\n      }\n    });\n  }\n}\nreturn rows;"
+        "jsCode": "const rows = [];\nfor (const item of items) {\n  const app = item.json;\n  for (const rev of (app.reviews || [])) {\n    const star = (rev.rating !== null && rev.rating !== undefined && rev.rating !== '') ? Number(rev.rating) : NaN;\n    if (star !== 1) continue;\n    rows.push({\n      json: {\n        appName: app.name,\n        handle: app.handle,\n        rating: app.rating,\n        pricingSummary: app.pricingSummary,\n        reviewDate: rev.reviewDate,\n        reviewStars: 1,\n        painPointText: rev.body,\n        appUrl: app.appUrl\n      }\n    });\n  }\n}\nreturn rows;"
       },
       "id": "flatten-reviews",
       "name": "Flatten 1-Star Pain Points",

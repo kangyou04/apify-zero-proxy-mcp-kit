@@ -3,8 +3,8 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Overview\nTracks live hiring velocity and AI/ML or Sales/GTM department expansion across 30 verified tech startups via public Greenhouse & Ashby JSON APIs.\n\n**Setup:** Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and select it in the HTTP Request node(s), pick a `presetPack` or `customBoards`, then push output rows to Clay, HubSpot, or Slack.",
-        "height": 210,
+        "content": "## Overview\nTracks live hiring velocity and AI/ML or Sales/GTM department expansion across 30 verified tech startups via public Greenhouse & Ashby JSON APIs.\n\n**Billing Note:** `includeIntentSummary: true` enriches each job row with `companyVelocity`/`companyHiringSignal` and stores full company summaries in Apify `OUTPUT_SUMMARY` (`$0.005`/company with active openings, even if your `departmentCategory`/`keyword` matches 0 job rows). Set `includeIntentSummary: false` if you only want filtered job rows without company intent summaries.\n\n**Setup:** Create an n8n **Header Auth** credential (`Name: Authorization`, `Value: Bearer <YOUR_APIFY_TOKEN>`) and select it in the HTTP Request node(s), pick a `presetPack` or `customBoards`, then push output rows to Clay, HubSpot, or Slack.",
+        "height": 290,
         "width": 320,
         "color": 7
       },

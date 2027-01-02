@@ -2,7 +2,7 @@
 
 Ready-to-import **n8n workflow JSON templates** and **Streamable HTTP MCP server configs** for 5 lightweight, zero-proxy Apify Actors running in **256 MB containers** with daily automated live healthchecks.
 
-> **Authentication:** All Apify REST API calls and remote MCP endpoints use standard **`Authorization: Bearer <YOUR_APIFY_TOKEN>`** headers (never URL query parameters). Free Apify accounts include sample caps and count compute + event usage against Apify's monthly included platform credit; empty results incur `$0` extraction event charges.
+> **Authentication:** All Apify REST API calls and remote MCP endpoints use standard **`Authorization: Bearer <YOUR_APIFY_TOKEN>`** headers (never URL query parameters). Free Apify accounts include sample caps and deduct Pay-Per-Event charges from Apify's monthly included credit; empty results incur `$0` extraction event charges (`apify-actor-start` `$0.00005` applies per run start).
 
 ---
 
@@ -26,13 +26,26 @@ Ready-to-import **n8n workflow JSON templates** and **Streamable HTTP MCP server
    - **Value**: `Bearer <YOUR_APIFY_TOKEN>`
 3. Select that credential in each Apify HTTP Request node (no API keys or credential IDs are bundled in these JSON files).
 
-- `n8n-templates/1-sam-federal-tenders-daily-alert.json` — Daily SAM.gov NAICS tenders + USASpending 12-month award benchmarks
-- `n8n-templates/2-shopify-1star-competitor-painpoints.json` — Weekly Shopify competitor pricing tiers & 1-star merchant churn triggers
-- `n8n-templates/3-ai-startup-hiring-intent-clay-slack.json` — Daily Greenhouse + Ashby hiring velocity & department expansion feed
-- `n8n-templates/4-cross-platform-ios-android-1star-churn-radar.json` — Idempotent parallel iOS + Android 1-star bug & churn radar (concurrency lock, composite dedupe keys, legacy sheet compatibility, decoupled Google Sheets storage vs Slack alert state, OpenAI summary cache)
-- `n8n-templates/5-daily-ios-android-top-charts-aso-tracker.json` — Daily iOS + Android Top Free charts, Android exact install counts & developer emails
+- `n8n-templates/1-sam-federal-tenders-daily-alert.json` — Daily SAM.gov NAICS tenders + USASpending 12-month award benchmarks (formats Slack/Email-ready alert messages; attach your Slack or Email node downstream)
+- `n8n-templates/2-shopify-1star-competitor-painpoints.json` — Weekly Shopify competitor pricing tiers & verified 1-star merchant churn triggers
+- `n8n-templates/3-ai-startup-hiring-intent-clay-slack.json` — Daily Greenhouse + Ashby hiring velocity & department expansion feed *(note: `includeIntentSummary: true` bills `$0.005`/company with active openings and writes summaries to Apify `OUTPUT_SUMMARY` even if department/keyword filters match 0 rows; set `false` for filtered job rows only)*
+- `n8n-templates/4-cross-platform-ios-android-1star-churn-radar.json` — Deduplicated, state-tracked parallel iOS + Android verified 1-star bug & churn radar (composite dedupe keys, legacy sheet compatibility, Google Sheets-persisted 6-state lifecycle `pending -> dispatching -> sent | alert_failed | alert_ambiguous | alert_config_error`, Sheet-cached AI summaries with zero reliance on `workflowStaticData`)
+- `n8n-templates/5-daily-ios-android-top-charts-aso-tracker.json` — Daily iOS + Android Top Free charts, Android exact install counts & developer emails *(requests `maxApps: 20` on both stores; on Apify Free plans, sample caps are 15 iOS / 10 Android apps)*
 
-Run automated template security & 9-scenario workflow state-machine tests locally:
+> **Template #4 Concurrency, Cache Scope, Slack Error Policy & Sheet Schema (No External DB):**
+> - **Deployment order** — Update both Apple and Google Play Actors before importing template 4. This template requests approved rows in OUTPUT_SUMMARY with includeReviewRowsInSummary enabled. Regular Actor inputs keep the existing output. Older Actors can return incomplete summaries, which this template treats as a collection warning.
+> - **Run diagnostics** — Inspect Prepare Pending Alert Digest for collectionErrorCount and collectionErrors, including below the alert threshold. A transport failure is one unavailable source. A valid empty summary is zero warnings. Slack includes warnings only when a review alert is sent. Avoid overlapping schedule and manual runs.
+> - **Tested in sequential local simulations**: Verified `rating === 1` filtering, cross-run deduplication (including missing review IDs, legacy sheets, and duplicate-row status precedence `sent > dispatching > alert_ambiguous > unknown_status > alert_config_error > alert_failed > pending`), Sheet-persisted AI summary reuse **only when the exact set of pending keys is unchanged** (if new reviews arrive before retry, a fresh summary is intentionally generated), and duplicate-safe handling if post-Slack `sent` update fails.
+> - **Slack error classification (`continueErrorOutput`, safe enum codes only — no raw error dumps)**:
+>   - `alert_failed` (auto-retried next run): confirmed transient non-delivery without transport or configuration conflicts (`429` / `ratelimited` / `service_unavailable`).
+>   - `alert_config_error` (paused until fixed): `invalid_auth`, `channel_not_found`, `missing_scope`, HTTP `401/403/404`.
+>   - `alert_ambiguous` / `dispatching` (not auto-resent): `ETIMEDOUT`, `ECONNRESET`, raw `5xx`, or post-Slack Sheet update failure. Verify Slack once and flip status to `pending` only if delivery was missed.
+>   - Unrecognized non-empty `alertStatus` values are quarantined as `unknown_status` (legacy blank `alertStatus` defaults to `sent`).
+> - **Architectural limits without external DB**: Neither n8n `workflowStaticData` nor Google Sheets provides an atomic distributed lock (`CAS`), so simultaneous overlapping executions reading the same initial sheet snapshot can still race. Do not overlap manual runs with the scheduled trigger on the same sheet; use PostgreSQL (`UNIQUE`/`FOR UPDATE`), Redis (`SET NX`), or n8n Queue concurrency=1 for concurrent triggers.
+> - **Required header row for a new `1-Star Radar` Google Sheet tab**:
+>   `snapshotDate,platform,appId,appName,developer,developerEmail,appRating,exactInstalls,reviewId,reviewStars,issueCategory,reviewTitle,painPointText,appVersion,reviewDate,storeUrl,alertStatus,alertBatchId,alertClaimedAt,alertSentAt,alertError,aiSummaryHash,aiSummary,savedAt,uniqueReviewKey`
+
+Run automated template security & isolated-execution workflow state-machine tests locally:
 ```bash
 node --test tests/n8n-workflow.test.mjs
 ```

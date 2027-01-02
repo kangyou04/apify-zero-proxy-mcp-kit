@@ -18,23 +18,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download official mcp-publisher v1.8.42
+      - name: Download & verify official mcp-publisher v1.8.42
         run: |
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
-          tar -xzf mcp-publisher.tar.gz
+          set -euo pipefail
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher_linux_amd64.tar.gz
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/registry_1.8.42_checksums.txt" -o checksums.txt
+          grep -E '^[[:xdigit:]]{64} [ *]mcp-publisher_linux_amd64\.tar\.gz$' checksums.txt | sha256sum --strict -c -
+          tar -xzf mcp-publisher_linux_amd64.tar.gz
           chmod +x mcp-publisher
           ./mcp-publisher --version
+
+      - name: Validate all five manifests before authentication
+        run: |
+          set -euo pipefail
+          files=(registry/*.server.json)
+          [[ "${#files[@]}" -eq 5 ]]
+          for f in registry/*.server.json; do
+            cp "$f" server.json
+            ./mcp-publisher validate
+          done
 
       - name: Authenticate via GitHub OIDC
         run: ./mcp-publisher login github-oidc
 
-      - name: Publish all 5 hosted MCP server manifests
+      - name: Publish validated manifests
         run: |
-          set -e
+          set -euo pipefail
           for f in registry/*.server.json; do
-            echo "=== Publishing $f ==="
+            echo "Publishing $f"
             cp "$f" server.json
-            ./mcp-publisher validate || true
             ./mcp-publisher publish
           done
-          rm -f server.json

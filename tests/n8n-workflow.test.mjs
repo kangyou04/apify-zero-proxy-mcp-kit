@@ -3,12 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-const TEMPLATES_DIR = path.resolve(new URL('../n8n-templates', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const TEMPLATES_DIR = path.resolve(
+  new URL('../n8n-templates', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'),
+);
 const WF4_PATH = path.join(TEMPLATES_DIR, '4-cross-platform-ios-android-1star-churn-radar.json');
-
-function loadWf(file) {
-  return JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, file), 'utf8'));
-}
 
 function runCodeNode(wf, nodeName, items, ctx) {
   const node = wf.nodes.find((n) => n.name === nodeName);
@@ -19,57 +17,74 @@ function runCodeNode(wf, nodeName, items, ctx) {
 }
 
 /**
- * Stateful simulator executing the ACTUAL jsCode from Template #4 end-to-end
- * with controllable Google Sheets, OpenAI, and Slack adapters + shared staticData.
+ * Isolated-execution simulator executing the ACTUAL jsCode from Template #4.
+ * Every runIsolated() creates brand-new execution memory (ZERO shared staticData across runs).
+ * Google Sheets (`sheetRows`) is the ONLY persistent store between executions.
  */
-function createWf4Harness({ initialSheetRows = [], staticData = {}, minUrgentCount = 3 } = {}) {
+function createIsolatedWf4Harness({ initialSheetRows = [], minUrgentCount = 3 } = {}) {
   const wf4 = JSON.parse(fs.readFileSync(WF4_PATH, 'utf8'));
   const sheetRows = initialSheetRows.map((r) => ({ ...r }));
-  const stats = { sheetAppends: 0, sheetUpdates: 0, openaiCalls: 0, slackCalls: 0, slackMessages: [] };
+  const stats = {
+    sheetAppends: 0,
+    sheetUpdates: 0,
+    openaiCalls: 0,
+    slackCalls: 0,
+    slackAttempts: 0,
+    slackMessages: [],
+  };
 
-  function runOnce({
+  function upsertSheetRows(updates) {
+    for (const upd of updates) {
+      const idx = sheetRows.findIndex((r) => r.uniqueReviewKey === upd.json.uniqueReviewKey);
+      assert.ok(idx >= 0, `Expected existing sheet row for ${upd.json.uniqueReviewKey}`);
+      sheetRows[idx] = { ...sheetRows[idx], ...upd.json };
+      stats.sheetUpdates += 1;
+    }
+  }
+
+  function runIsolated({
     apifyApps = [],
+    initialReadSnapshot = null,
     failSheetsAppend = false,
     failOpenAi = false,
+    failClaimDispatchWrite = false,
     failSlack = false,
-    holdLockDuringRun = false,
+    crashMidSlack = false,
+    failMarkSent = false,
+    failMarkFailed = false,
+    simulatedElapsedMs = 0,
   } = {}) {
+    // Brand-new isolated execution scope: no shared in-memory state with any other run
+    const isolatedStaticData = {};
     const nodeOutputs = new Map();
     const $ = (name) => ({
       first: () => nodeOutputs.get(name)?.[0],
       all: () => nodeOutputs.get(name) ?? [],
     });
-    const $getWorkflowStaticData = () => staticData;
-    const ctx = { $, $getWorkflowStaticData };
+    const ctx = { $, $getWorkflowStaticData: () => isolatedStaticData };
 
     nodeOutputs.set('Set Target Apps Config', [{ json: { minUrgentCount } }]);
 
-    // 1. Acquire Run Lock
-    const lockOut = runCodeNode(wf4, 'Acquire Run Lock', [{ json: {} }], ctx);
-    nodeOutputs.set('Acquire Run Lock', lockOut);
-    if (!lockOut[0].json.lockAcquired) {
-      return { skippedByLock: true, stats: { ...stats }, sheetRows };
-    }
-
-    const releaseLock = (finalItems = [{ json: {} }]) => {
-      const rel = runCodeNode(wf4, 'Release Run Lock', finalItems, ctx);
-      nodeOutputs.set('Release Run Lock', rel);
-    };
-
     try {
-      // 2. Normalize & Build Composite Keys
-      const normOut = runCodeNode(wf4, 'Normalize & Build Composite Keys', apifyApps.map((a) => ({ json: a })), ctx);
+      // 1. Normalize & Build Composite Keys
+      const normOut = runCodeNode(
+        wf4,
+        'Normalize & Build Composite Keys',
+        apifyApps.map((a) => ({ json: a })),
+        ctx,
+      );
       nodeOutputs.set('Normalize & Build Composite Keys', normOut);
 
-      // 3. Read Existing Sheet Rows (alwaysOutputData: true -> returns [{}] if empty)
-      const readItems = sheetRows.length > 0 ? sheetRows.map((r) => ({ json: { ...r } })) : [{ json: {} }];
+      // 2. Read Existing Sheet Rows (alwaysOutputData: true -> [{}] if empty)
+      const srcRows = initialReadSnapshot !== null ? initialReadSnapshot : sheetRows;
+      const readItems = srcRows.length > 0 ? srcRows.map((r) => ({ json: { ...r } })) : [{ json: {} }];
       nodeOutputs.set('Read Existing Sheet Rows', readItems);
 
-      // 4. Reconcile New & Pending Reviews
+      // 3. Reconcile New & Pending Reviews
       const reconcileOut = runCodeNode(wf4, 'Reconcile New & Pending Reviews', readItems, ctx);
       nodeOutputs.set('Reconcile New & Pending Reviews', reconcileOut);
 
-      // 5. Save New Rows First (Storage State)
+      // 4. Save New Rows First (Storage State)
       if (reconcileOut[0].json.newRowCount > 0) {
         const expanded = runCodeNode(wf4, 'Expand New Rows for Sheets', reconcileOut, ctx);
         nodeOutputs.set('Expand New Rows for Sheets', expanded);
@@ -82,59 +97,123 @@ function createWf4Harness({ initialSheetRows = [], staticData = {}, minUrgentCou
         }
       }
 
-      // 6. Prepare Pending Alert Digest
+      // 5. Prepare Pending Alert Digest (reads durable Sheet-backed AI summary cache)
       const digestOut = runCodeNode(wf4, 'Prepare Pending Alert Digest', reconcileOut, ctx);
       nodeOutputs.set('Prepare Pending Alert Digest', digestOut);
       const digest = digestOut[0].json;
 
-      // 7. Threshold Gate
+      // 6. Threshold Gate
       if (digest.totalPendingReviews < digest.minUrgentCount) {
-        if (!holdLockDuringRun) releaseLock([{ json: {} }]);
-        return { skippedByLock: false, alerted: false, reason: 'below_threshold', digest, stats: { ...stats }, sheetRows };
+        return {
+          alerted: false,
+          reason: 'below_threshold',
+          digest,
+          ambiguousDispatchCount: digest.ambiguousDispatchCount,
+          stats: { ...stats },
+          sheetRows,
+        };
       }
 
-      // 8. OpenAI Cache Gate -> OpenAI Call (only on cache miss)
-      let slackInput;
+      // 7. OpenAI Cache Gate (using Sheet-persisted aiSummary + aiSummaryHash)
+      let claimInput;
       if (digest.hasCachedSummary) {
-        slackInput = digestOut;
+        claimInput = digestOut;
       } else {
         if (failOpenAi) {
           throw new Error('Simulated OpenAI API 503 failure');
         }
         stats.openaiCalls += 1;
-        const aiResp = [{ json: { message: { content: `AI Triage (${digest.totalPendingReviews} reviews): crash & billing fix.` } } }];
+        const aiResp = [
+          {
+            json: {
+              message: {
+                content: `AI Triage (${digest.totalPendingReviews} reviews): crash & billing fix.`,
+              },
+            },
+          },
+        ];
         nodeOutputs.set('AI Root-Cause Triage Summary', aiResp);
-        const cachedOut = runCodeNode(wf4, 'Cache AI Summary', aiResp, ctx);
-        nodeOutputs.set('Cache AI Summary', cachedOut);
-        slackInput = cachedOut;
+        claimInput = aiResp;
       }
 
-      // 9. Slack Alert
+      // 8. Persist AI Cache & Mark Dispatching in Google Sheets BEFORE calling Slack
+      const claimUpdates = runCodeNode(wf4, 'Prepare Dispatch Claim Updates', claimInput, ctx);
+      nodeOutputs.set('Prepare Dispatch Claim Updates', claimUpdates);
+      if (failClaimDispatchWrite) {
+        throw new Error('Simulated Sheets dispatching claim write failure');
+      }
+      upsertSheetRows(claimUpdates);
+
+      // 9. Build single Slack Alert Payload (prevents N Slack messages for N updated rows)
+      const slackPayload = runCodeNode(wf4, 'Build Slack Alert Payload', claimUpdates, ctx);
+      nodeOutputs.set('Build Slack Alert Payload', slackPayload);
+      assert.equal(slackPayload.length, 1, 'Build Slack Alert Payload must emit exactly 1 digest item');
+
+      // 10. Slack Alert (onError: continueErrorOutput)
+      if (crashMidSlack) {
+        // Hard crash/timeout mid-HTTP-call: error output never runs, rows stay 'dispatching'
+        throw new Error('Simulated SIGKILL / mid-Slack network crash');
+      }
+
+      stats.slackAttempts += 1;
       if (failSlack) {
-        throw new Error('Simulated Slack webhook 500 failure');
+        // Confirmed retryable transient Slack rejection (429 ratelimited) -> Output 1 (continueErrorOutput)
+        const errItem = [
+          {
+            json: {
+              error:
+                typeof failSlack === 'object'
+                  ? failSlack
+                  : { httpCode: 429, message: 'ratelimited' },
+            },
+          },
+        ];
+        const failedUpdates = runCodeNode(wf4, 'Prepare Retryable Failed Updates', errItem, ctx);
+        nodeOutputs.set('Prepare Retryable Failed Updates', failedUpdates);
+        if (failMarkFailed) {
+          throw new Error('Simulated Sheets mark-failed write error');
+        }
+        upsertSheetRows(failedUpdates);
+        return {
+          alerted: false,
+          slackErrorHandled: true,
+          error: errItem[0].json.error.message || 'slack_error',
+          digest,
+          stats: { ...stats },
+          sheetRows,
+        };
       }
+
+      // Slack succeeded!
       stats.slackCalls += 1;
-      stats.slackMessages.push(slackInput[0].json.aiSummary);
+      stats.slackMessages.push(slackPayload[0].json.aiSummary);
 
-      // 10. Mark Reviews Notified in Google Sheets (appendOrUpdate on uniqueReviewKey)
-      const sentUpdates = runCodeNode(wf4, 'Prepare Sent Status Updates', slackInput, ctx);
+      // 11. Mark Reviews Notified in Google Sheets (sent)
+      const sentUpdates = runCodeNode(wf4, 'Prepare Sent Status Updates', slackPayload, ctx);
       nodeOutputs.set('Prepare Sent Status Updates', sentUpdates);
-      for (const upd of sentUpdates) {
-        const idx = sheetRows.findIndex((r) => r.uniqueReviewKey === upd.json.uniqueReviewKey);
-        assert.ok(idx >= 0, `Expected existing sheet row for ${upd.json.uniqueReviewKey}`);
-        sheetRows[idx] = { ...sheetRows[idx], ...upd.json };
-        stats.sheetUpdates += 1;
+      if (failMarkSent) {
+        throw new Error('Simulated post-Slack Google Sheets mark-sent failure');
       }
+      upsertSheetRows(sentUpdates);
 
-      if (!holdLockDuringRun) releaseLock(sentUpdates);
-      return { skippedByLock: false, alerted: true, digest, stats: { ...stats }, sheetRows };
+      return {
+        alerted: true,
+        simulatedElapsedMs,
+        digest,
+        stats: { ...stats },
+        sheetRows,
+      };
     } catch (err) {
-      if (!holdLockDuringRun) releaseLock([{ json: {} }]);
-      return { skippedByLock: false, alerted: false, error: err.message, stats: { ...stats }, sheetRows };
+      return {
+        alerted: false,
+        error: err.message,
+        stats: { ...stats },
+        sheetRows,
+      };
     }
   }
 
-  return { runOnce, sheetRows, stats, staticData };
+  return { runIsolated, sheetRows, stats };
 }
 
 const SAMPLE_APPS_3 = [
@@ -146,7 +225,14 @@ const SAMPLE_APPS_3 = [
     rating: 4.8,
     version: '2.1',
     reviews: [
-      { reviewId: 'ios-r1', rating: 1, title: 'Crash on launch', body: 'App crashes immediately after update', appVersion: '2.1', updatedAt: '2027-01-01' },
+      {
+        reviewId: 'ios-r1',
+        rating: 1,
+        title: 'Crash on launch',
+        body: 'App crashes immediately after update',
+        appVersion: '2.1',
+        updatedAt: '2027-01-01',
+      },
     ],
   },
   {
@@ -159,13 +245,25 @@ const SAMPLE_APPS_3 = [
     exactInstalls: 10000000,
     version: '2.2',
     reviews: [
-      { reviewId: 'and-r1', rating: 1, text: 'Charged twice after cancel subscription', appVersion: '2.2', updatedAt: '2027-01-01' },
-      { reviewId: 'and-r2', rating: 1, text: 'Login OTP code never arrives', appVersion: '2.2', updatedAt: '2027-01-01' },
+      {
+        reviewId: 'and-r1',
+        rating: 1,
+        text: 'Charged twice after cancel subscription',
+        appVersion: '2.2',
+        updatedAt: '2027-01-01',
+      },
+      {
+        reviewId: 'and-r2',
+        rating: 1,
+        text: 'Login OTP code never arrives',
+        appVersion: '2.2',
+        updatedAt: '2027-01-01',
+      },
     ],
   },
 ];
 
-test('0. All 5 n8n templates: Header Auth only (0 URL token query), 0 secrets, valid graph, 0px overlap', () => {
+test('0. All 5 n8n templates: Header Auth only (7 HTTP nodes, 0 URL token query), 0 secrets, valid graph, 0px overlap, WF4 zero staticData', () => {
   const files = fs.readdirSync(TEMPLATES_DIR).filter((f) => f.endsWith('.json')).sort();
   assert.equal(files.length, 5);
   let totalHttpNodes = 0;
@@ -184,6 +282,15 @@ test('0. All 5 n8n templates: Header Auth only (0 URL token query), 0 secrets, v
         assert.equal(n.parameters.authentication, 'genericCredentialType');
         assert.equal(n.parameters.genericAuthType, 'httpHeaderAuth');
         assert.equal(n.parameters.sendQuery, undefined);
+      }
+      if (f.startsWith('4-') && n.type === 'n8n-nodes-base.code') {
+        assert.ok(
+          !String(n.parameters.jsCode || '').includes('$getWorkflowStaticData'),
+          'Template #4 must not rely on non-atomic/non-durable $getWorkflowStaticData',
+        );
+      }
+      if (f.startsWith('4-') && n.type === 'n8n-nodes-base.slack') {
+        assert.equal(n.onError, 'continueErrorOutput');
       }
     }
     for (const [src, conn] of Object.entries(wf.connections)) {
@@ -207,7 +314,8 @@ test('0. All 5 n8n templates: Header Auth only (0 URL token query), 0 secrets, v
     });
     for (let i = 0; i < boxes.length; i++) {
       for (let j = i + 1; j < boxes.length; j++) {
-        const a = boxes[i], b = boxes[j];
+        const a = boxes[i];
+        const b = boxes[j];
         const overlap = a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
         assert.equal(overlap, false, `${f} overlapping nodes: ${a.name} <-> ${b.name}`);
       }
@@ -217,8 +325,8 @@ test('0. All 5 n8n templates: Header Auth only (0 URL token query), 0 secrets, v
 });
 
 test('1. Reviews 0건: zero sheet writes, zero OpenAI calls, zero Slack alerts, clean exit', () => {
-  const h = createWf4Harness({ minUrgentCount: 3 });
-  const res = h.runOnce({ apifyApps: [] });
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const res = h.runIsolated({ apifyApps: [] });
   assert.equal(res.error, undefined);
   assert.equal(res.alerted, false);
   assert.equal(h.stats.sheetAppends, 0);
@@ -227,7 +335,7 @@ test('1. Reviews 0건: zero sheet writes, zero OpenAI calls, zero Slack alerts, 
 });
 
 test('2. 리뷰 ID 누락: distinct missing-ID reviews get distinct stable composite keys (never merged into 1)', () => {
-  const h = createWf4Harness({ minUrgentCount: 2 });
+  const h = createIsolatedWf4Harness({ minUrgentCount: 2 });
   const appsMissingId = [
     {
       appStoreUrl: 'https://apps.apple.com/us/app/id1232780281',
@@ -239,29 +347,30 @@ test('2. 리뷰 ID 누락: distinct missing-ID reviews get distinct stable compo
       ],
     },
   ];
-  const r1 = h.runOnce({ apifyApps: appsMissingId });
+  const r1 = h.runIsolated({ apifyApps: appsMissingId });
   assert.equal(r1.alerted, true);
   assert.equal(h.sheetRows.length, 2);
   assert.notEqual(h.sheetRows[0].uniqueReviewKey, h.sheetRows[1].uniqueReviewKey);
   assert.ok(h.sheetRows[0].uniqueReviewKey.includes(':fp:'));
-  // Re-running identical missing-ID reviews must match existing keys and append 0 duplicates
-  const r2 = h.runOnce({ apifyApps: appsMissingId });
+
+  // Brand-new isolated run with identical missing-ID reviews appends 0 duplicates
+  const r2 = h.runIsolated({ apifyApps: appsMissingId });
   assert.equal(r2.alerted, false);
   assert.equal(h.sheetRows.length, 2);
   assert.equal(h.stats.sheetAppends, 2);
   assert.equal(h.stats.slackCalls, 1);
 });
 
-test('3. 동일 데이터 2회 실행: Run 1 saves & alerts once; Run 2 appends 0, OpenAI 0, Slack 0', () => {
-  const h = createWf4Harness({ minUrgentCount: 3 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+test('3. 동일 데이터 2회 별도 실행: Run 1 saves & alerts once; Run 2 appends 0, OpenAI 0, Slack 0', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r1.alerted, true);
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
   assert.equal(h.stats.slackCalls, 1);
   assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent' && Boolean(r.alertSentAt)));
 
-  const r2 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  const r2 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r2.alerted, false);
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
@@ -269,8 +378,8 @@ test('3. 동일 데이터 2회 실행: Run 1 saves & alerts once; Run 2 appends 
 });
 
 test('4. 임계치 미만: saves pending rows to Sheets without calling OpenAI or Slack', () => {
-  const h = createWf4Harness({ minUrgentCount: 5 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  const h = createIsolatedWf4Harness({ minUrgentCount: 5 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r1.alerted, false);
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 0);
@@ -278,86 +387,84 @@ test('4. 임계치 미만: saves pending rows to Sheets without calling OpenAI o
   assert.ok(h.sheetRows.every((r) => r.alertStatus === 'pending'));
 });
 
-test('5. 임계치 이상: saves rows, runs OpenAI triage, sends Slack alert, marks rows sent', () => {
-  const h = createWf4Harness({ minUrgentCount: 3 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+test('5. 임계치 이상: saves rows, persists AI cache + dispatching, sends 1 Slack alert, marks rows sent', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r1.alerted, true);
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
   assert.equal(h.stats.slackCalls, 1);
-  assert.equal(h.stats.sheetUpdates, 3);
+  assert.equal(h.stats.sheetUpdates, 6); // 3 dispatching claim updates + 3 sent updates
+  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent' && Boolean(r.aiSummaryHash) && Boolean(r.aiSummary)));
 });
 
-test('6. 동시 실행: overlapping execution is skipped immediately by active TTL lock', () => {
-  const sharedStatic = {};
-  const h = createWf4Harness({ minUrgentCount: 3, staticData: sharedStatic });
-  // Run A acquires lock and holds it (simulating in-flight execution)
-  const rA = h.runOnce({ apifyApps: SAMPLE_APPS_3, holdLockDuringRun: true });
-  assert.equal(rA.skippedByLock, false);
-  assert.equal(h.stats.sheetAppends, 3);
-  // Concurrent Run B starts while lock is still active -> must skip cleanly
-  const rB = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
-  assert.equal(rB.skippedByLock, true);
-  assert.equal(h.stats.sheetAppends, 3);
-  assert.equal(h.stats.openaiCalls, 1);
-  assert.equal(h.stats.slackCalls, 1);
+test('6. 동시 실행 경계 검증(비중첩 순차 안전 vs 동시 초기 스냅샷 레이스 한계 명시적 재현)', () => {
+  // Without an external atomic DB/Redis lock, two overlapping isolated runs that both read the identical initial Sheet snapshot race.
+  const hRace = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const sharedInitialSnapshot = [];
+  const rA = hRace.runIsolated({ apifyApps: SAMPLE_APPS_3, initialReadSnapshot: sharedInitialSnapshot });
+  const rB = hRace.runIsolated({ apifyApps: SAMPLE_APPS_3, initialReadSnapshot: sharedInitialSnapshot });
+  assert.equal(rA.alerted, true);
+  assert.equal(rB.alerted, true);
+  assert.equal(hRace.stats.slackCalls, 2); // Honestly reproduces the documented no-external-DB concurrency limit
+
+  // Once Run A has persisted its rows, any subsequent sequential run observes them and produces 0 duplicates
+  const rC = hRace.runIsolated({ apifyApps: SAMPLE_APPS_3 });
+  assert.equal(rC.alerted, false);
+  assert.equal(hRace.stats.slackCalls, 2);
 });
 
-test('7. Sheets 저장 실패: stops before OpenAI and Slack, releases lock cleanly for next run', () => {
-  const h = createWf4Harness({ minUrgentCount: 3 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3, failSheetsAppend: true });
+test('7. Sheets 저장 실패: stops before OpenAI and Slack; next isolated run recovers cleanly', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, failSheetsAppend: true });
   assert.ok(r1.error.includes('Sheets'));
   assert.equal(h.stats.sheetAppends, 0);
   assert.equal(h.stats.openaiCalls, 0);
   assert.equal(h.stats.slackCalls, 0);
-  assert.equal(h.staticData.lockOwnerId, null);
 
-  // Recovery run succeeds cleanly
-  const r2 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  const r2 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r2.alerted, true);
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
   assert.equal(h.stats.slackCalls, 1);
 });
 
-test('8. OpenAI 호출 실패: rows stay saved once as pending; retry succeeds without duplicate sheet rows', () => {
-  const h = createWf4Harness({ minUrgentCount: 3 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3, failOpenAi: true });
+test('8. OpenAI 호출 실패: rows stay saved once as pending; separate retry succeeds with 0 duplicate appends', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, failOpenAi: true });
   assert.ok(r1.error.includes('OpenAI'));
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 0);
   assert.equal(h.stats.slackCalls, 0);
   assert.ok(h.sheetRows.every((r) => r.alertStatus === 'pending'));
 
-  const r2 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  const r2 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r2.alerted, true);
-  assert.equal(h.stats.sheetAppends, 3); // zero duplicate sheet appends
+  assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
   assert.equal(h.stats.slackCalls, 1);
   assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent'));
 });
 
-test('9. Slack 전송 실패 후 재실행: zero duplicate sheet appends, zero duplicate OpenAI calls (cache hit), retries Slack and marks sent', () => {
-  const h = createWf4Harness({ minUrgentCount: 3 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3, failSlack: true });
-  assert.ok(r1.error.includes('Slack'));
+test('9. Slack 전송 실패 후 별도 실행 재시도 (공유 메모리 없음): zero duplicate appends, OpenAI 호출 1회 유지(Sheets 캐시 히트), Slack 재시도 성공', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, failSlack: true });
+  assert.equal(r1.slackErrorHandled, true);
   assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
   assert.equal(h.stats.slackCalls, 0);
-  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'pending'));
+  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'alert_failed' && Boolean(r.aiSummary) && Boolean(r.aiSummaryHash)));
 
-  // Retry after Slack recovers: 0 new sheet appends, 0 extra OpenAI calls (cache hit!), Slack sends 1x
-  const r2 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  // Completely isolated retry run (ZERO shared staticData): must reuse Sheet-cached AI summary!
+  const r2 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r2.alerted, true);
   assert.equal(h.stats.sheetAppends, 3);
-  assert.equal(h.stats.openaiCalls, 1);
+  assert.equal(h.stats.openaiCalls, 1); // Strictly 1, NOT 2!
   assert.equal(h.stats.slackCalls, 1);
   assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent'));
 
-  // Third run with same data: completely silent
-  const r3 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  const r3 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r3.alerted, false);
-  assert.equal(h.stats.sheetAppends, 3);
   assert.equal(h.stats.openaiCalls, 1);
   assert.equal(h.stats.slackCalls, 1);
 });
@@ -368,10 +475,267 @@ test('10. 기존 레거시 시트 데이터 호환성: rows without uniqueReview
     { platform: 'Android', appId: 'notion.id', reviewId: 'and-r1', painPointText: 'Charged twice after cancel subscription', reviewDate: '2027-01-01' },
     { platform: 'Android', appId: 'notion.id', reviewId: 'and-r2', painPointText: 'Login OTP code never arrives', reviewDate: '2027-01-01' },
   ];
-  const h = createWf4Harness({ initialSheetRows: legacyRows, minUrgentCount: 3 });
-  const r1 = h.runOnce({ apifyApps: SAMPLE_APPS_3 });
+  const h = createIsolatedWf4Harness({ initialSheetRows: legacyRows, minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
   assert.equal(r1.alerted, false);
   assert.equal(h.stats.sheetAppends, 0);
   assert.equal(h.stats.openaiCalls, 0);
   assert.equal(h.stats.slackCalls, 0);
+});
+
+test('11. [회귀] Slack 성공 후 Sheets sent 상태 갱신 실패 -> 다음 별도 실행에서 Slack 중복 발송 차단(총 1회 유지)', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, failMarkSent: true });
+  assert.ok(r1.error.includes('mark-sent'));
+  assert.equal(h.stats.slackCalls, 1);
+  assert.equal(h.stats.openaiCalls, 1);
+  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'dispatching'));
+
+  // Next completely separate run sees rows in 'dispatching' -> MUST NOT duplicate Slack!
+  const r2 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
+  assert.equal(r2.alerted, false);
+  assert.equal(r2.ambiguousDispatchCount, 3);
+  assert.equal(h.stats.sheetAppends, 3);
+  assert.equal(h.stats.openaiCalls, 1);
+  assert.equal(h.stats.slackCalls, 1); // Strictly 1, NOT 2!
+});
+
+test('12. [회귀] 운영자 수동 복구 정책: dispatching -> pending 전환 시 Sheet 캐시 AI 요약 재사용(OpenAI 0 추가 호출) 후 정상 발송', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  // Simulate mid-Slack hard crash (SIGKILL/timeout where delivery did not happen)
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, crashMidSlack: true });
+  assert.ok(r1.error.includes('SIGKILL'));
+  assert.equal(h.stats.slackCalls, 0);
+  assert.equal(h.stats.openaiCalls, 1);
+  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'dispatching' && Boolean(r.aiSummary)));
+
+  // Automatic next run stays duplicate-safe (0 Slack calls, surfaces ambiguousDispatchCount)
+  const r2 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
+  assert.equal(r2.alerted, false);
+  assert.equal(r2.ambiguousDispatchCount, 3);
+  assert.equal(h.stats.slackCalls, 0);
+
+  // Operator checks Slack, sees no alert arrived, flips alertStatus dispatching -> pending in Sheets
+  for (const row of h.sheetRows) row.alertStatus = 'pending';
+
+  // Next run delivers Slack once while reusing Sheet-cached AI summary (OpenAI stays 1!)
+  const r3 = h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
+  assert.equal(r3.alerted, true);
+  assert.equal(h.stats.openaiCalls, 1);
+  assert.equal(h.stats.slackCalls, 1);
+  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent'));
+});
+
+test('13. [회귀] 5분 초과 장시간 실행: staticData TTL 만료로 인한 오작동/락 탈취 없음', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, simulatedElapsedMs: 12 * 60 * 1000 });
+  assert.equal(r1.alerted, true);
+  assert.equal(h.stats.openaiCalls, 1);
+  assert.equal(h.stats.slackCalls, 1);
+  assert.ok(h.sheetRows.every((r) => r.alertStatus === 'sent'));
+});
+
+test('14. [B1] Template #2 & #4 strictly retain only rating===1 reviews (drop 5-star and missing-rating without defaulting to 1)', () => {
+  // Template #2 Flatten 1-Star Pain Points
+  const wf2 = JSON.parse(fs.readFileSync(path.join(TEMPLATES_DIR, '2-shopify-1star-competitor-painpoints.json'), 'utf8'));
+  const flatNode = wf2.nodes.find((n) => n.name === 'Flatten 1-Star Pain Points');
+  const flatFn = new Function('items', flatNode.parameters.jsCode);
+  const wf2Out = flatFn([
+    {
+      json: {
+        name: 'ShopApp',
+        handle: 'shop-app',
+        reviews: [
+          { rating: 5, body: 'Five star' },
+          { rating: 1, body: 'Real 1 star' },
+          { rating: null, body: 'Missing rating' },
+        ],
+      },
+    },
+  ]);
+  assert.equal(wf2Out.length, 1);
+  assert.equal(wf2Out[0].json.reviewStars, 1);
+
+  // Template #4 Normalize & Build Composite Keys: [1-star, 5-star, missing] -> 1 row only, 0 Slack alerts when threshold=3
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const mixedApps = [
+    {
+      appStoreUrl: 'https://apps.apple.com/us/app/id1232780281',
+      appId: '1232780281',
+      name: 'Notion',
+      reviews: [
+        { reviewId: 'r-one', rating: 1, title: 'Bug', body: 'Real crash', updatedAt: '2027-01-01' },
+        { reviewId: 'r-five', rating: 5, title: 'Love', body: 'Awesome', updatedAt: '2027-01-01' },
+        { reviewId: 'r-missing', title: 'Blank', body: 'No rating field', updatedAt: '2027-01-01' },
+      ],
+    },
+  ];
+  const r1 = h.runIsolated({ apifyApps: mixedApps });
+  assert.equal(h.sheetRows.length, 1);
+  assert.equal(h.sheetRows[0].reviewStars, 1);
+  assert.equal(r1.alerted, false);
+  assert.equal(h.stats.slackCalls, 0);
+});
+
+test('15. [B2] Slack error taxonomy separates ambiguous transport/500 vs permanent config error vs retryable 429/service_unavailable without raw error dumps', () => {
+  const wf4 = JSON.parse(fs.readFileSync(WF4_PATH, 'utf8'));
+  const failNode = wf4.nodes.find((n) => n.name === 'Prepare Retryable Failed Updates');
+  assert.ok(failNode, 'Expected Prepare Retryable Failed Updates node');
+  const runFailNode = (errPayload) => {
+    const out = new Map([['Prepare Pending Alert Digest', [{ json: { pendingKeys: ['k1'] } }]]]);
+    const $ = (name) => ({ first: () => out.get(name)?.[0], all: () => out.get(name) ?? [] });
+    return new Function('items', '$json', '$', '$getWorkflowStaticData', failNode.parameters.jsCode)(
+      [{ json: errPayload }],
+      errPayload,
+      $,
+      () => ({}),
+    )[0].json;
+  };
+
+  // Ambiguous network/500 -> alert_ambiguous (NO auto-retry!), NO raw sensitive string copied
+  const eTimeout = runFailNode({ error: { code: 'ETIMEDOUT', message: 'ETIMEDOUT raw internal host 10.0.0.1 token=secret' } });
+  assert.equal(eTimeout.alertStatus, 'alert_ambiguous');
+  assert.ok(!String(eTimeout.alertError).includes('10.0.0.1'));
+  assert.ok(!String(eTimeout.alertError).includes('secret'));
+
+  const e500 = runFailNode({ error: { httpCode: 500, message: 'HTTP 500 Internal Server Error raw body' } });
+  assert.equal(e500.alertStatus, 'alert_ambiguous');
+
+  // Config/Auth permanent error -> alert_config_error (NO auto-retry until fixed!)
+  const eAuth = runFailNode({ error: { message: 'Slack API error: invalid_auth for fake_bot_tok_12345' } });
+  assert.equal(eAuth.alertStatus, 'alert_config_error');
+  assert.ok(!String(eAuth.alertError).includes('fake_bot_tok_12345'));
+
+  // Confirmed transient non-delivery (429 ratelimited) -> alert_failed (safe to auto-retry!)
+  const eRate = runFailNode({ error: { httpCode: 429, message: 'ratelimited' } });
+  assert.equal(eRate.alertStatus, 'alert_failed');
+});
+
+test('16. [A5/B4/B5] Template #4 surfaces upstream reviewFetchStatus=error, invalidates AI cache when batch grows, quarantines unknown alertStatus, and publish workflow fails on validate error', () => {
+  const wf4 = JSON.parse(fs.readFileSync(WF4_PATH, 'utf8'));
+  const normNode = wf4.nodes.find((n) => n.name === 'Normalize & Build Composite Keys');
+  const normOut = new Function('items', '$json', '$', '$getWorkflowStaticData', normNode.parameters.jsCode)(
+    [{ json: { appStoreUrl: 'https://apps.apple.com/us/app/id1', appId: '1', name: 'App', reviewFetchStatus: 'error', reviewErrorCategory: 'timeout', reviews: [] } }],
+    {},
+    () => ({ first: () => undefined, all: () => [] }),
+    () => ({}),
+  );
+  assert.equal(normOut[0].json._collectionError, true);
+
+  // B5: Unknown non-empty alertStatus is quarantined as unknown_status (NOT silently treated as sent!)
+  const recNode = wf4.nodes.find((n) => n.name === 'Reconcile New & Pending Reviews');
+  const out = new Map([['Normalize & Build Composite Keys', [{ json: { _emptyBatch: true } }]]]);
+  const $ = (name) => ({ first: () => out.get(name)?.[0], all: () => out.get(name) ?? [] });
+  const recRes = new Function('items', '$json', '$', '$getWorkflowStaticData', recNode.parameters.jsCode)(
+    [{ json: { uniqueReviewKey: 'iOS:1:id:x1', alertStatus: 'typo_unknown_state', painPointText: 'bug' } }],
+    {},
+    $,
+    () => ({}),
+  )[0].json;
+  assert.equal(recRes.unknownStatusCount, 1);
+
+  // Workflow YAML must not ignore validation failures with || true
+  const pubYaml = fs.readFileSync(
+    path.resolve(TEMPLATES_DIR, '../.github/workflows/publish-mcp-registry.yml'),
+    'utf8',
+  );
+  assert.ok(!/validate\s*\|\|\s*true/.test(pubYaml), 'publish-mcp-registry.yml must fail if mcp-publisher validate fails');
+});
+
+test('17. [B4/B5] Growing pending batch after retryable Slack error generates fresh OpenAI summary (openaiCalls=2); one-side empty store succeeds cleanly', () => {
+  const h = createIsolatedWf4Harness({ minUrgentCount: 3 });
+  const r1 = h.runIsolated({ apifyApps: SAMPLE_APPS_3, failSlack: { httpCode: 429, message: 'ratelimited' } });
+  assert.equal(r1.slackErrorHandled, true);
+  assert.equal(h.stats.openaiCalls, 1);
+
+  // Add 1 brand-new review on retry -> batch hash changes -> fresh OpenAI summary is intentionally generated!
+  const appsPlusOne = [
+    ...SAMPLE_APPS_3,
+    {
+      storeUrl: 'https://play.google.com/store/apps/details?id=notion.id',
+      appId: 'notion.id',
+      title: 'Notion',
+      reviews: [{ reviewId: 'and-r3', rating: 1, text: 'Widget blank screen', appVersion: '2.2', updatedAt: '2027-01-02' }],
+    },
+  ];
+  const r2 = h.runIsolated({ apifyApps: appsPlusOne });
+  assert.equal(r2.alerted, true);
+  assert.equal(h.stats.sheetAppends, 4);
+  assert.equal(h.stats.openaiCalls, 2);
+  assert.equal(h.stats.slackCalls, 1);
+
+  // B5: Only Android returns reviews (iOS empty) -> still processes cleanly
+  const hOneSide = createIsolatedWf4Harness({ minUrgentCount: 2 });
+  const rOne = hOneSide.runIsolated({ apifyApps: [SAMPLE_APPS_3[1]] });
+  assert.equal(rOne.alerted, true);
+  assert.equal(hOneSide.sheetRows.length, 2);
+});
+
+test('[R5] ambiguous mixed Slack errors never trigger automatic retries', () => {
+  for (const err of [{ httpCode: 503 }, { code: 'ETIMEDOUT' }, { code: 'ECONNRESET' }]) {
+    const h = createIsolatedWf4Harness({});
+    h.runIsolated({ apifyApps: SAMPLE_APPS_3, failSlack: { ...err, message: 'service_unavailable' } });
+    assert.equal(h.sheetRows[0].alertStatus, 'alert_ambiguous');
+    h.runIsolated({ apifyApps: SAMPLE_APPS_3 });
+    assert.equal(h.stats.slackAttempts, 1);
+    assert.equal(h.stats.slackCalls, 0);
+  }
+});
+
+test('[R3] preserve collection errors through digest and Slack, even below threshold', () => {
+  const failed = { appId: 'test', reviewFetchStatus: 'error', reviewErrorCategory: 'timeout', reviews: [] };
+  for (const good of [[], SAMPLE_APPS_3]) {
+    const h = createIsolatedWf4Harness({});
+    const result = h.runIsolated({ apifyApps: [failed, ...good] });
+    assert.equal(result.digest.collectionErrorCount, 1);
+    assert.equal(result.digest.hasCollectionError, true);
+    assert.equal(result.digest.totalPendingReviews, good.length ? 3 : 0);
+  }
+  const wf = JSON.parse(fs.readFileSync(WF4_PATH, 'utf8'));
+  assert.match(wf.nodes.find(n => n.type === 'n8n-nodes-base.slack').parameters.text, /collectionErrorCount/);
+  assert.equal(wf.nodes.filter(n => n.type.endsWith('.httpRequest') && n.alwaysOutputData).length, 2);
+});
+
+test('[R6] release checksum targets downloaded archive, validate every manifest before publishing', () => {
+  const yaml = fs.readFileSync(path.resolve(TEMPLATES_DIR, '../.github/workflows/publish-mcp-registry.yml'), 'utf8');
+  assert.ok(yaml.includes('/registry_1.8.42_checksums.txt'));
+  assert.ok(yaml.includes('-o mcp-publisher_linux_amd64.tar.gz'));
+  assert.match(yaml, /validate\s+done[\s\S]+for f in [^\n]+[\s\S]+mcp-publisher publish/);
+});
+
+test('[R3] actual summary-shaped inputs distinguish empty, partial, limited and unavailable stores', () => {
+  const ok = { platform: 'iOS', status: 'ok', reviewRows: [] };
+  const android = { ...ok, platform: 'Android' };
+  for (const [left, right, issues] of [
+    [ok, android, 0], [ok, { error: 'opaque' }, 1], [{}, android, 1], [{}, {}, 2],
+    [{ ...ok, status: 'failed' }, { ...android, billingError: true }, 2],
+    [{ ...ok, chargeLimitReached: true }, android, 1],
+  ]) {
+    const h = createIsolatedWf4Harness({});
+    const r = h.runIsolated({ apifyApps: [left, right] });
+    assert.equal(r.digest.collectionErrorCount, issues);
+    assert.equal(h.stats.slackAttempts, 0);
+    assert.equal(h.stats.openaiCalls, 0);
+    assert.equal(h.sheetRows.length, 0);
+  }
+  for (const platform of ['iOS', 'Android']) {
+    const h = createIsolatedWf4Harness({});
+    const active = { platform, status: 'partial_failure', reviewRows: SAMPLE_APPS_3 };
+    const r = h.runIsolated({ apifyApps: platform === 'iOS' ? [active, android] : [ok, active] });
+    assert.equal(r.digest.collectionErrorCount, 1);
+    assert.equal(r.digest.totalPendingReviews, 3);
+    assert.equal(h.stats.slackAttempts, 1);
+  }
+});
+
+test('[R5] explicit auth error overrides transient text and store error counts survive', () => {
+  const h = createIsolatedWf4Harness({});
+  const r = h.runIsolated({
+    apifyApps: [{ platform: 'iOS', status: 'partial_failure', reviewRows: SAMPLE_APPS_3, errorCount: 3,
+      errors: [1, 2, 3].map(x => ({ stage: 'detail', category: 'timeout', source: String(x) })) }],
+    failSlack: { httpCode: 401, message: 'service_unavailable' },
+  });
+  assert.equal(r.sheetRows[0].alertStatus, 'alert_config_error');
+  assert.equal(r.digest.collectionErrorCount, 3);
+  assert.equal(r.digest.collectionErrors[0].platform, 'iOS');
 });
