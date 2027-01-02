@@ -2,7 +2,17 @@
 
 Ready-to-import **n8n workflow JSON templates** and **Streamable HTTP MCP server configs** for 5 lightweight, zero-proxy Apify Actors running in **256 MB containers** with daily automated live healthchecks.
 
-> **Authentication:** All Apify REST API calls and remote MCP endpoints use standard **`Authorization: Bearer <YOUR_APIFY_TOKEN>`** headers (never URL query parameters). Free Apify accounts include sample caps and deduct Pay-Per-Event charges from Apify's monthly included credit; empty results incur `$0` extraction event charges (`apify-actor-start` `$0.00005` applies per run start).
+## Choose a starting point
+
+Open an Actor below and copy its small JSON example. The hosted run works without n8n or Slack. Connect the services used by your chosen workflow before enabling a schedule.
+
+- [Track new federal bids and past awards](https://apify.com/kangyou04/apify-sam-tenders-mcp) · solicitationNumber, responseDate, awardBenchmarkSummary
+- [Compare Shopify app prices and merchant complaints](https://apify.com/kangyou04/apify-shopify-apps-mcp) · handle, pricingSummary, extractedReviewCount
+- [Find open jobs by company and department](https://apify.com/kangyou04/apify-ats-hiring-intent-mcp) · companyName, title, departmentCategory, jobUrl
+- [Investigate iOS release complaints](https://apify.com/kangyou04/apify-appstore-intelligence-mcp) · appId, name, version, extractedReviewCount
+- [Compare Android app installs and ratings](https://apify.com/kangyou04/apify-google-play-mcp) · appId, title, exactInstalls, reviewCountExtracted
+
+> **Authentication:** All Apify REST API calls and remote MCP endpoints use standard **`Authorization: Bearer <YOUR_APIFY_TOKEN>`** headers (never URL query parameters). Free Apify accounts include sample caps and deduct Pay-Per-Event charges from Apify's monthly included credit. The start event costs `$0.00005` at 256 MB. Job fees are zero for empty job lists, but optional company summaries may still incur charges.
 
 ---
 
